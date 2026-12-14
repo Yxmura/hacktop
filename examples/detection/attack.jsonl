@@ -1,0 +1,2 @@
+{"ts": 1, "event": {"EventID": "1", "Hostname": "ws-01", "User": "alice", "CommandLine": "whoami /priv"}}
+{"ts": 2, "event": {"EventID": "1", "Hostname": "ws-02", "User": "bob", "CommandLine": "whoami /priv /fo csv"}}

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.hx/
+.demo*/
+bundle/
+.live*/
+docs/runs/*/artifacts/

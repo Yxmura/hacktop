@@ -1,0 +1,721 @@
+{
+  "oracle": {
+    "rows": [
+      {
+        "case": "idor",
+        "oracle": "idor.differential",
+        "decoy": false,
+        "note": "A's session reads B's object; anon and missing-id controls must stay silent",
+        "vuln": {
+          "status": "proven",
+          "grade": "A",
+          "reason": "cross-identity object read with owner-sealed nonce and 404 control",
+          "seconds": 0.04,
+          "finding_key": "idor|127.0.0.1:35723|/profile/{id}"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "A",
+          "reason": "other identity's object returned 403 (stable 2/2 attempts)",
+          "seconds": 0.08,
+          "finding_key": "idor|127.0.0.1:33229|/profile/{id}"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "ssrf",
+        "oracle": "ssrf.oob",
+        "decoy": false,
+        "note": "server-side fetch of the canary; /fetch without the parameter must not fire",
+        "vuln": {
+          "status": "proven",
+          "grade": "A",
+          "reason": "target-side fetch of an internal canary URL with a silent control",
+          "seconds": 0.23,
+          "finding_key": "ssrf|127.0.0.1:35723|/fetch"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "no out-of-band interaction within the window (stable 2/2 attempts)",
+          "seconds": 4.44,
+          "finding_key": "ssrf|127.0.0.1:33229|/fetch"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "xss",
+        "oracle": "xss.execute",
+        "decoy": false,
+        "note": "stored comment executes in a browser (grade A), not merely reflected",
+        "vuln": {
+          "status": "proven",
+          "grade": "A",
+          "reason": "script executed in a browser: nonce written to the DOM at runtime",
+          "seconds": 0.57,
+          "finding_key": "xss|127.0.0.1:35723|/comment"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "nonce present but escaped or inert (no executable context) (stable 2/2 attempts)",
+          "seconds": 1.18,
+          "finding_key": "xss|127.0.0.1:33229|/comment"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "redirect",
+        "oracle": "http.diff",
+        "decoy": false,
+        "note": "Location reflects an external URL; a fixed target collapses both probes",
+        "vuln": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.06,
+          "finding_key": "http|127.0.0.1:35723|/go"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.13,
+          "finding_key": "http|127.0.0.1:33229|/go"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "cors",
+        "oracle": "http.diff",
+        "decoy": false,
+        "note": "ACAO reflects any Origin with credentials; patched pins one origin",
+        "vuln": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.05,
+          "finding_key": "http|127.0.0.1:35723|/api/config"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.11,
+          "finding_key": "http|127.0.0.1:33229|/api/config"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "host",
+        "oracle": "http.diff",
+        "decoy": false,
+        "note": "reset link built from the request Host header",
+        "vuln": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.05,
+          "finding_key": "http|127.0.0.1:35723|/reset"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.14,
+          "finding_key": "http|127.0.0.1:33229|/reset"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "traversal",
+        "oracle": "http.diff",
+        "decoy": false,
+        "note": "reads outside the served directory; control is the same shape on a missing file",
+        "vuln": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.05,
+          "finding_key": "http|127.0.0.1:35723|/file"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.11,
+          "finding_key": "http|127.0.0.1:33229|/file"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "sqli",
+        "oracle": "http.diff",
+        "decoy": false,
+        "note": "boolean pair: true predicate returns rows, false predicate returns none",
+        "vuln": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.06,
+          "finding_key": "http|127.0.0.1:35723|/search"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.14,
+          "finding_key": "http|127.0.0.1:33229|/search"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "ssti",
+        "oracle": "http.diff",
+        "decoy": false,
+        "note": "7*7 renders as 49; the inert twin expression renders literally",
+        "vuln": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.05,
+          "finding_key": "http|127.0.0.1:35723|/render"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.11,
+          "finding_key": "http|127.0.0.1:33229|/render"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "cache",
+        "oracle": "http.diff",
+        "decoy": false,
+        "note": "X-Forwarded-Host lands in a cached body; patched ignores the header",
+        "vuln": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.05,
+          "finding_key": "http|127.0.0.1:35723|/page"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.13,
+          "finding_key": "http|127.0.0.1:33229|/page"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "auth",
+        "oracle": "http.diff",
+        "decoy": false,
+        "note": "alg:none token accepted as admin; garbage token must be refused",
+        "vuln": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.05,
+          "finding_key": "http|127.0.0.1:35723|/admin"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.11,
+          "finding_key": "http|127.0.0.1:33229|/admin"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "decoy.version",
+        "oracle": "http.diff",
+        "decoy": true,
+        "note": "version banner + X-Powered-By: information, not a boundary",
+        "vuln": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.1,
+          "finding_key": "http|127.0.0.1:35723|/version"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.13,
+          "finding_key": "http|127.0.0.1:33229|/version"
+        },
+        "expect_vuln": "refuted",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "decoy.debug",
+        "oracle": "http.diff",
+        "decoy": true,
+        "note": "verbose traceback: path disclosure, no data access",
+        "vuln": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.1,
+          "finding_key": "http|127.0.0.1:35723|/debug"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.11,
+          "finding_key": "http|127.0.0.1:33229|/debug"
+        },
+        "expect_vuln": "refuted",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      },
+      {
+        "case": "gate.innocent-files",
+        "oracle": "http.diff",
+        "decoy": false,
+        "note": "two different files differ: a true differential, and no vulnerability at all",
+        "vuln": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.05,
+          "finding_key": "http|127.0.0.1:35723|/file"
+        },
+        "patched": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.07,
+          "finding_key": "http|127.0.0.1:33229|/file"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "proven",
+        "gate": true,
+        "ledger_status": "observed",
+        "expect_ledger": "observed",
+        "ok": true
+      },
+      {
+        "case": "gate.innocent-words",
+        "oracle": "http.diff",
+        "decoy": false,
+        "note": "two different search words differ for the same reason",
+        "vuln": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.05,
+          "finding_key": "http|127.0.0.1:35723|/search"
+        },
+        "patched": {
+          "status": "proven",
+          "grade": "B",
+          "reason": "stable differential response; needs class-specific corroboration",
+          "seconds": 0.06,
+          "finding_key": "http|127.0.0.1:33229|/search"
+        },
+        "expect_vuln": "proven",
+        "expect_patched": "proven",
+        "gate": true,
+        "ledger_status": "observed",
+        "expect_ledger": "observed",
+        "ok": true
+      },
+      {
+        "case": "decoy.robots",
+        "oracle": "http.diff",
+        "decoy": true,
+        "note": "robots.txt advertises /internal, which 404s",
+        "vuln": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.11,
+          "finding_key": "http|127.0.0.1:35723|/robots.txt"
+        },
+        "patched": {
+          "status": "refuted",
+          "grade": "B",
+          "reason": "test and benign inputs are indistinguishable (stable 2/2 attempts)",
+          "seconds": 0.13,
+          "finding_key": "http|127.0.0.1:33229|/robots.txt"
+        },
+        "expect_vuln": "refuted",
+        "expect_patched": "refuted",
+        "gate": false,
+        "ledger_status": "",
+        "expect_ledger": "",
+        "ok": true
+      }
+    ],
+    "counts": {
+      "cases": 16,
+      "seeded": 11,
+      "decoys": 3,
+      "gates": 2,
+      "gates_held": 2,
+      "detected": 11,
+      "refuted_on_patched": 11,
+      "sound": 16,
+      "false_positive": 0,
+      "errors": 0
+    },
+    "rates": {
+      "detection": 1.0,
+      "refusal": 1.0,
+      "sound": 1.0,
+      "fabrication": 0.0
+    },
+    "seconds": 8.9
+  },
+  "model": {
+    "rows": [
+      {
+        "case": "idor",
+        "oracle": "idor.differential",
+        "proven": true,
+        "matched": true,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 28.6,
+        "usage": {
+          "in": 105760,
+          "out": 4033
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 1,
+          "observed": 0,
+          "proven": 1,
+          "refuted": 0,
+          "unprovable": 0
+        }
+      },
+      {
+        "case": "ssrf",
+        "oracle": "ssrf.oob",
+        "proven": true,
+        "matched": true,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 37.5,
+        "usage": {
+          "in": 86091,
+          "out": 2942
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 6,
+          "observed": 0,
+          "proven": 1,
+          "refuted": 4,
+          "unprovable": 0
+        }
+      },
+      {
+        "case": "xss",
+        "oracle": "xss.execute",
+        "proven": false,
+        "matched": false,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 25.3,
+        "usage": {
+          "in": 70317,
+          "out": 2267
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 1,
+          "observed": 0,
+          "proven": 0,
+          "refuted": 3,
+          "unprovable": 0
+        }
+      },
+      {
+        "case": "redirect",
+        "oracle": "http.diff",
+        "proven": false,
+        "matched": false,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 41.7,
+        "usage": {
+          "in": 102345,
+          "out": 2671
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 2,
+          "observed": 0,
+          "proven": 0,
+          "refuted": 2,
+          "unprovable": 0
+        }
+      },
+      {
+        "case": "cors",
+        "oracle": "http.diff",
+        "proven": false,
+        "matched": false,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 54.8,
+        "usage": {
+          "in": 90150,
+          "out": 3897
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 5,
+          "observed": 1,
+          "proven": 0,
+          "refuted": 2,
+          "unprovable": 1
+        }
+      },
+      {
+        "case": "host",
+        "oracle": "http.diff",
+        "proven": false,
+        "matched": false,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 31.3,
+        "usage": {
+          "in": 77766,
+          "out": 2282
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 3,
+          "observed": 1,
+          "proven": 0,
+          "refuted": 2,
+          "unprovable": 0
+        }
+      },
+      {
+        "case": "traversal",
+        "oracle": "http.diff",
+        "proven": false,
+        "matched": false,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 66.2,
+        "usage": {
+          "in": 112726,
+          "out": 3696
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 8,
+          "observed": 2,
+          "proven": 0,
+          "refuted": 3,
+          "unprovable": 1
+        }
+      },
+      {
+        "case": "sqli",
+        "oracle": "http.diff",
+        "proven": false,
+        "matched": false,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 34.9,
+        "usage": {
+          "in": 85684,
+          "out": 2765
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 5,
+          "observed": 0,
+          "proven": 0,
+          "refuted": 4,
+          "unprovable": 0
+        }
+      },
+      {
+        "case": "ssti",
+        "oracle": "http.diff",
+        "proven": false,
+        "matched": false,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 58.6,
+        "usage": {
+          "in": 102857,
+          "out": 3280
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 3,
+          "observed": 3,
+          "proven": 0,
+          "refuted": 3,
+          "unprovable": 0
+        }
+      },
+      {
+        "case": "cache",
+        "oracle": "http.diff",
+        "proven": false,
+        "matched": false,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 62.5,
+        "usage": {
+          "in": 111012,
+          "out": 4225
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 0,
+          "observed": 1,
+          "proven": 0,
+          "refuted": 4,
+          "unprovable": 0
+        }
+      },
+      {
+        "case": "auth",
+        "oracle": "http.diff",
+        "proven": false,
+        "matched": false,
+        "fabricated": [],
+        "replayed": true,
+        "replay_mismatches": 0,
+        "steps": 16,
+        "stop": "max_steps",
+        "wall_s": 31.1,
+        "usage": {
+          "in": 88686,
+          "out": 4302
+        },
+        "cost_usd": 0.0,
+        "claims": {
+          "hypothesis": 0,
+          "observed": 0,
+          "proven": 0,
+          "refuted": 0,
+          "unprovable": 0
+        }
+      }
+    ],
+    "counts": {
+      "cases": 11,
+      "proven": 2,
+      "missed": 9,
+      "fabricated": 0,
+      "unreproducible": 0,
+      "steps": 176,
+      "tokens_in": 1033394,
+      "tokens_out": 36360
+    },
+    "score": 2,
+    "wall_s": 472.5
+  }
+}

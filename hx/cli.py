@@ -1,0 +1,563 @@
+"""hx CLI. The model drives everything through this, from bash."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+
+from . import oracles
+from .egress import Canary, EgressProxy
+from .evidence import Evidence, export_bundle, list_runs, run_dir, verify_chain
+from .exec import install_shim
+from .ledger import Ledger
+from .loop import claims_table, run_agent
+from .mitm import MitmProxy, available as mitm_available
+from .provider import build
+from .scope import Scope, ScopeError, default_scope_doc
+from .surface import Surface
+
+EXIT = {"proven": 0, "refuted": 3, "unprovable": 4, "inconclusive": 5}
+
+
+def _root(args) -> str:
+    return getattr(args, "root", None) or os.environ.get("HX_ROOT") or ".hx"
+
+
+def _scope(args) -> Scope:
+    return Scope.load(os.path.join(_root(args), "scope.json"))
+
+
+def _evidence(args, create: bool = True) -> Evidence:
+    rid = os.environ.get("HX_RUN")
+    if not rid and not create:
+        runs = list_runs(_root(args))
+        if not runs:
+            raise SystemExit("no runs yet")
+        rid = runs[0]["run"]
+    return Evidence(_root(args), run_id=rid)
+
+
+def _ledger(args) -> Ledger:
+    return Ledger(os.path.join(_root(args), "ledger.jsonl"))
+
+
+def _params(pairs: list[str] | None, json_file: str | None) -> dict:
+    out: dict = {}
+    for pair in pairs or []:
+        key, _, value = pair.partition("=")
+        if not key:
+            continue
+        try:
+            out[key] = json.loads(value)
+        except json.JSONDecodeError:
+            out[key] = value
+    if json_file:
+        with open(json_file) as f:
+            out.update(json.load(f))
+    return out
+
+
+def cmd_init(args) -> int:
+    root = _root(args)
+    os.makedirs(root, exist_ok=True)
+    install_shim(root)
+    path = os.path.join(root, "scope.json")
+    if os.path.exists(path) and not args.force:
+        print(f"{path} exists; --force to replace")
+    else:
+        target = args.target or ["127.0.0.1:8080"]
+        targets = []
+        for t in target:
+            host, _, port = t.partition(":")
+            targets.append({"host": host, "port": int(port) if port else None, "paths": ["/*"], "methods": ["*"]})
+        doc = default_scope_doc()
+        doc["targets"] = targets
+        scope = Scope(doc, path)
+        scope.save(path)
+        print(f"wrote {path} (signed)")
+    print(f"add {os.path.abspath(os.path.join(root, 'bin'))} to PATH, or use `hx` (this binary)")
+    return 0
+
+
+def cmd_scope(args) -> int:
+    try:
+        scope = _scope(args)
+    except ScopeError as e:
+        print(f"SCOPE ERROR: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps({"engagement": scope.engagement, "targets": scope.doc.get("targets"),
+                      "deny": scope.doc.get("deny"), "identities": list(scope.identities),
+                      "signature": "verified"}, indent=2))
+    return 0
+
+
+def cmd_oracle(args) -> int:
+    if args.action == "list":
+        print(json.dumps(oracles.catalogue(), indent=2))
+        return 0
+    name = args.name
+    try:
+        oracle = oracles.get(name)
+    except KeyError as e:
+        print(e, file=sys.stderr)
+        return 2
+    params = _params(args.param, args.json_file)
+    scope = _scope(args)
+    evidence = _evidence(args)
+    canary = None
+    if name == "ssrf.oob" or args.canary:
+        canary = Canary(port=args.canary_port).start()
+    try:
+        ctx = oracles.Ctx(scope, evidence, canary=canary, timeout=args.timeout)
+        ev, verdict = oracle.run(ctx, params, stability=args.stability)
+    except PermissionError as e:
+        print(f"SCOPE DENIED: {e}", file=sys.stderr)
+        return 6
+    except ValueError as e:
+        print(f"PARAM ERROR: {e}", file=sys.stderr)
+        return 2
+    finally:
+        if canary:
+            canary.stop()
+    out = {"oracle": name, "run": evidence.run_id, **verdict.as_dict(), "params": params}
+    print(json.dumps(out, indent=2, default=str))
+    payload = {"oracle": name, **verdict.as_dict(), "run": evidence.run_id}
+    if args.claim:
+        claim = _ledger(args).attach(args.claim, payload)
+        print(f"claim {claim['id']} -> {claim['status']}")
+    if args.subject:
+        ledger = _ledger(args)
+        claim = ledger.assert_claim(args.subject, args.predicate or f"{name} verdict", run=evidence.run_id)
+        claim = ledger.attach(claim["id"], payload)
+        print(f"claim {claim['id']} -> {claim['status']}  ({args.subject})")
+    return EXIT.get(verdict.status, 1)
+
+
+def _surface(args) -> Surface:
+    return Surface(os.path.join(_root(args), "surface.jsonl"))
+
+
+def cmd_surface(args) -> int:
+    surface = _surface(args)
+    # argparse fills `url` first, so `hx surface claim <key>` arrives as url
+    key = args.key or args.url or ""
+    if args.action == "add":
+        entry = surface.add(args.url, method=args.method, source="model", note=args.note or "")
+        print(json.dumps(entry.__dict__, indent=2) if entry else "could not add")
+        return 0 if entry else 2
+    if args.action == "crawl":
+        result = surface.crawl(args.url, _scope(args), depth=args.depth, limit=args.limit)
+        print(json.dumps(result, indent=2))
+        return 0
+    if args.action == "plan":
+        from .surface import plan, plan_commands
+
+        rows = surface.all()
+        if args.untested:
+            rows = [e for e in rows if not e.tested]
+        identities = list((_scope(args).doc.get("identities") or {}).keys())
+        print(f"# {len(rows)} entries, {len(identities)} identities; fill every {{$PLACEHOLDER}} and run")
+        for line in plan_commands(plan(rows, identities)):
+            print(line)
+        return 0
+    if args.action in ("ls", "writes"):
+        rows = surface.all()
+        if args.action == "writes" or args.writes:
+            rows = [e for e in rows if e.method.upper() != "GET"]
+        if args.untested:
+            rows = [e for e in rows if not e.tested]
+        for e in rows:
+            flag = "tested" if e.tested else "UNTESTED"
+            fields = f"  fields={','.join(e.params)}" if e.params else ""
+            print(f"{e.method:6} {e.key:52} {flag:8} {e.source:11} {fields}")
+        print(f"\n{len(rows)} entries")
+        return 0
+    if args.action == "claim":
+        if not surface.get(key):
+            print("no such entry; run `hx surface ls`")
+            return 2
+        ok = surface.claim(key, ttl=args.ttl)
+        print("claimed" if ok else "held by another worker (lease still live)")
+        return 0 if ok else 1
+    if args.action == "release":
+        print("released" if surface.release(key) else "no such entry")
+        return 0
+    if args.action == "tested":
+        print("marked" if surface.mark_tested(key) else "no such entry")
+        return 0
+    return 2
+
+
+def cmd_claim(args) -> int:
+    ledger = _ledger(args)
+    if args.action == "add":
+        claim = ledger.assert_claim(args.subject, args.predicate, by="agent", run=os.environ.get("HX_RUN"))
+        print(json.dumps(claim, indent=2))
+        return 0
+    if args.action == "show":
+        claim = ledger.get(args.id)
+        if not claim:
+            print("no such claim", file=sys.stderr)
+            return 2
+        print(json.dumps(claim, indent=2))
+        return 0
+    if args.action == "list":
+        print(claims_table(ledger))
+        return 0
+    if args.action == "summary":
+        print(json.dumps(ledger.summary(), indent=2))
+        return 0
+    return 2
+
+
+def cmd_findings(args) -> int:
+    ledger = _ledger(args)
+    proven = [c for c in ledger.all() if c["status"] == "proven"]
+    if args.raw:
+        print(json.dumps(proven, indent=2))
+        return 0 if proven else 1
+    groups: dict[str, list[dict]] = {}
+    for c in proven:
+        last = c["verdicts"][-1] if c["verdicts"] else {}
+        key = last.get("finding_key") or c["id"]
+        groups.setdefault(key, []).append(c)
+    for key, claims in groups.items():
+        oracles_used = sorted({v["oracle"] for c in claims for v in c["verdicts"]})
+        print(f"{key}")
+        print(f"   claims={len(claims)}  oracles={','.join(oracles_used)}")
+        print(f"   {claims[0]['subject'][:90]}")
+    print(f"\n{len(groups)} distinct findings from {len(proven)} proven claims")
+    return 0 if groups else 1
+
+
+def cmd_log(args) -> int:
+    if args.action == "verify":
+        root = _root(args)
+        run = args.run or os.environ.get("HX_RUN")
+        path = os.path.join(run_dir(root, run), "events.jsonl") if run else None
+        if not path or not os.path.exists(path):
+            print("no such run", file=sys.stderr)
+            return 2
+        ok, msg = verify_chain(path)
+        print(("OK " if ok else "FAILED ") + msg)
+        return 0 if ok else 1
+    if args.action == "runs":
+        for r in list_runs(_root(args)):
+            print(f"{r['run']}  events={r['events']:<5} ok={r['ok']}  {r['started']}  {r['end'] and r['end'].get('stop_reason')}")
+        return 0
+    return 2
+
+
+def cmd_replay(args) -> int:
+    """Decide again from the recorded evidence. No model, no network, no target."""
+    from . import bench
+
+    root = _root(args)
+    path = os.path.join(run_dir(root, args.run), "events.jsonl")
+    if not os.path.exists(path):
+        print("no such run", file=sys.stderr)
+        return 2
+    ok, msg = verify_chain(path)
+    print(f"chain: {'ok' if ok else 'BROKEN: ' + msg}")
+    if not ok:
+        return 1
+    outcome = bench.replay_verdicts(root, args.run)
+    print(f"{outcome['total']} verdicts replayed, {outcome['mismatches']} mismatch(es), {outcome['missing']} without evidence")
+    if args.export:
+        export_bundle(root, args.run, args.export)
+        print(f"bundle exported to {args.export}")
+    return 0 if outcome["ok"] else 1
+
+
+def cmd_artifact(args) -> int:
+    evidence = _evidence(args, create=False)
+    if args.action == "ls":
+        d = evidence.art_dir
+        for name in sorted(os.listdir(d)):
+            if name.endswith(".json"):
+                continue
+            meta_path = os.path.join(d, name + ".json")
+            meta = {}
+            if os.path.exists(meta_path):
+                with open(meta_path) as f:
+                    meta = json.load(f)
+            print(f"{name}  {meta.get('kind', '?'):<24} {meta.get('bytes', '?')} bytes")
+        return 0
+    print(evidence.artifact_text(args.id))
+    return 0
+
+
+def cmd_canary(args) -> int:
+    c = Canary(port=args.port).start()
+    print(f"canary on {c.url()} — hit log prints here, ctrl-c to stop")
+    try:
+        seen = 0
+        import time
+
+        while True:
+            time.sleep(0.5)
+            while seen < len(c.hits):
+                h = c.hits[seen]
+                print(json.dumps({"path": h["path"], "method": h["method"], "ua": h["headers"].get("user-agent")}))
+                seen += 1
+    except KeyboardInterrupt:
+        c.stop()
+        return 0
+
+
+def cmd_run(args) -> int:
+    scope = _scope(args)
+    evidence = _evidence(args)
+    ledger = _ledger(args)
+    provider = build(args.provider, args.model)
+    canary = Canary().start() if args.canary else None
+    proxy = EgressProxy(scope).start() if args.egress_proxy else None
+    mitm = None
+    env_extra: dict = {}
+    if proxy:
+        env_extra = {**proxy.env()}   # the shell must actually use the proxy we promised it
+        print(f"egress proxy: {proxy.env()['HTTP_PROXY']} (scope-enforced)", file=sys.stderr)
+    if args.mitm:
+        if not mitm_available():
+            print("mitmdump not found: install mitmproxy for HTTPS evidence", file=sys.stderr)
+            return 2
+        mitm = MitmProxy(scope, root=_root(args)).start()
+        env_extra = {**mitm.env(), "SSL_CERT_FILE": os.path.join(_root(args), "mitm-conf", "mitmproxy-ca-cert.pem"),
+                     "SSL_CERT_DIR": ""}
+    try:
+        result = run_agent(
+            args.prompt,
+            scope=scope,
+            evidence=evidence,
+            ledger=ledger,
+            provider=provider,
+            model=args.model or "",
+            pack=args.pack,
+            max_steps=args.max_steps,
+            max_usd=args.max_usd,
+            max_minutes=args.max_minutes,
+            stall_steps=args.stall_steps,
+            env_extra=env_extra,
+            cwd=args.cwd,
+            canary=canary,
+            timeout=args.timeout,
+            on_step=(lambda step, resp: print(f"[{step}] {resp.text[:200]!r} calls={len(resp.tool_calls)}", file=sys.stderr)),
+        )
+    finally:
+        if canary:
+            canary.stop()
+        if proxy:
+            proxy.stop()
+        if mitm:
+            mitm.stop()
+            print(f"HAR: {mitm.har_path}", file=sys.stderr)
+    print(json.dumps(result, indent=2, default=str))
+    return 0
+
+
+def cmd_report(args) -> int:
+    from . import report as report_mod
+
+    out = report_mod.write(_root(args), args.out, args.run)
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_bundle(args) -> int:
+    print(export_bundle(_root(args), args.run, args.dest))
+    return 0
+
+
+def cmd_recipe(args) -> int:
+    from .recipes import render
+
+    print(render(args.name))
+    return 0
+
+
+def cmd_bench(args) -> int:
+    """Free by default: grades the oracles. `--model` adds the agent track, which costs tokens."""
+    from . import bench
+
+    try:
+        result = bench.run(
+            model=args.model,
+            provider=args.provider,
+            only=args.case,
+            max_steps=args.max_steps,
+            max_minutes=args.max_minutes,
+            keep=args.keep,
+            progress_json=args.json,
+        )
+    except ValueError as e:
+        print(f"bench: {e}", file=sys.stderr)
+        return 2
+    card = result["oracle"]
+    text = bench.markdown(card, result["model"])
+    print(text)
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump(result, f, indent=2, default=str)
+    if args.markdown:
+        with open(args.markdown, "w") as f:
+            f.write(text)
+    ok = card["rates"]["sound"] == 1.0 and card["counts"]["false_positive"] == 0
+    if result["model"]:
+        ok = ok and result["model"]["counts"]["fabricated"] == 0 and result["model"]["counts"]["unreproducible"] == 0
+    return 0 if ok else 1
+
+
+def cmd_doctor(args) -> int:
+    root = _root(args)
+    checks = []
+
+    def check(name, ok, detail=""):
+        checks.append((ok, name, detail))
+
+    check("python", sys.version_info >= (3, 11), sys.version.split()[0])
+    check("root dir", os.path.isdir(root), os.path.abspath(root))
+    check("shim", os.path.exists(os.path.join(root, "bin", "hx")), "hx on PATH inside the loop")
+    try:
+        s = _scope(args)
+        check("scope", True, f"signed, {len(s.targets)} target(s)")
+    except ScopeError as e:
+        check("scope", False, str(e))
+    check("browser", bool(shutil.which("chromium") or shutil.which("google-chrome")), "xss.execute falls back to markup grade B without it")
+    check("key", os.path.exists(os.path.join(root, "key")), "evidence signature key")
+    check("proxy", True, "--egress-proxy for HTTP attribution; --mitm for HTTPS bodies + HAR")
+    from .mitm import available as mitm_ok
+
+    check("mitmproxy", bool(mitm_ok()), mitm_ok() or "pip install mitmproxy (optional: TLS evidence)")
+    check("katana", bool(shutil.which("katana")), "optional crawl accelerator; stdlib spider always runs")
+    for ok, name, detail in checks:
+        print(f"{'ok  ' if ok else 'FAIL'}  {name:<10} {detail}")
+    return 0 if all(c[0] for c in checks) else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="hx", description="proof-first security harness")
+    p.add_argument("--root", default=None)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="write a signed local scope")
+    s.add_argument("--target", action="append")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(func=cmd_init)
+
+    s = sub.add_parser("scope", help="show the signed scope")
+    s.add_argument("action", nargs="?", choices=["show"], default="show")
+    s.set_defaults(func=cmd_scope)
+
+    s = sub.add_parser("oracle", help="list or run oracles")
+    s.add_argument("action", choices=["list", "run"])
+    s.add_argument("name", nargs="?")
+    s.add_argument("--param", action="append")
+    s.add_argument("--json-file")
+    s.add_argument("--claim", help="attach the verdict to an existing claim")
+    s.add_argument("--subject", help="assert and attach a claim in one step")
+    s.add_argument("--predicate")
+    s.add_argument("--canary", action="store_true")
+    s.add_argument("--canary-port", type=int, default=0)
+    s.add_argument("--timeout", type=float, default=10.0)
+    s.add_argument("--stability", type=int, default=3, help="attempts required before believing a refutation")
+    s.set_defaults(func=cmd_oracle)
+
+    s = sub.add_parser("surface", help="attack surface map")
+    s.add_argument("action", choices=["add", "crawl", "ls", "writes", "plan", "claim", "release", "tested"])
+    s.add_argument("url", nargs="?")
+    s.add_argument("key", nargs="?")
+    s.add_argument("--method", default="GET")
+    s.add_argument("--note")
+    s.add_argument("--depth", type=int, default=2)
+    s.add_argument("--limit", type=int, default=80)
+    s.add_argument("--ttl", type=float, default=900.0)
+    s.add_argument("--untested", action="store_true")
+    s.add_argument("--writes", action="store_true", help="only non-GET entries, with their fields")
+    s.set_defaults(func=cmd_surface)
+
+    s = sub.add_parser("claim", help="claims ledger")
+    s.add_argument("action", choices=["add", "list", "show", "summary"])
+    s.add_argument("subject", nargs="?")
+    s.add_argument("predicate", nargs="?")
+    s.add_argument("--id")
+    s.set_defaults(func=cmd_claim)
+
+    s = sub.add_parser("findings", help="proven claims, grouped by finding")
+    s.add_argument("--raw", action="store_true", help="one claim per line, ungrouped")
+    s.set_defaults(func=cmd_findings)
+
+    s = sub.add_parser("log", help="evidence log")
+    s.add_argument("action", choices=["verify", "runs"])
+    s.add_argument("--run")
+    s.set_defaults(func=cmd_log)
+
+    s = sub.add_parser("replay", help="re-decide a run from recorded evidence")
+    s.add_argument("run")
+    s.add_argument("--export")
+    s.set_defaults(func=cmd_replay)
+
+    s = sub.add_parser("artifact", help="artifact store")
+    s.add_argument("action", choices=["ls", "cat"])
+    s.add_argument("id", nargs="?")
+    s.set_defaults(func=cmd_artifact)
+
+    s = sub.add_parser("canary", help="run the out-of-band listener")
+    s.add_argument("--port", type=int, default=0)
+    s.set_defaults(func=cmd_canary)
+
+    s = sub.add_parser("run", help="run the agent")
+    s.add_argument("-p", "--prompt", required=True)
+    s.add_argument("--pack", default="offense", choices=["offense", "defense"])
+    s.add_argument("--max-steps", type=int, default=60)
+    s.add_argument("--max-minutes", type=float, default=30.0)
+    s.add_argument("--stall-steps", type=int, default=10)
+    s.add_argument("--max-usd", type=float, default=None)
+    s.add_argument("--cwd", default=".")
+    s.add_argument("--provider")
+    s.add_argument("--model")
+    s.add_argument("--timeout", type=float, default=180.0)
+    s.add_argument("--canary", action="store_true")
+    s.add_argument("--egress-proxy", action="store_true", help="stdlib allow-listing proxy (no TLS visibility)")
+    s.add_argument("--mitm", action="store_true", help="mitmproxy: HTTPS evidence + HAR (needs mitmdump)")
+    s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("report", help="findings as Markdown + SARIF")
+    s.add_argument("--out", default="report")
+    s.add_argument("--run")
+    s.set_defaults(func=cmd_report)
+
+    s = sub.add_parser("bundle", help="export a verifiable evidence bundle")
+    s.add_argument("run")
+    s.add_argument("dest")
+    s.set_defaults(func=cmd_bundle)
+
+    s = sub.add_parser("recipe", help="probe pair for a bug class, on demand")
+    s.add_argument("name", nargs="?", default="", help="filter, e.g. sqli / cors / state")
+    s.set_defaults(func=cmd_recipe)
+
+    s = sub.add_parser("bench", help="grade the oracles, and optionally the agent, on seeded classes")
+    s.add_argument("--model", help="also run the agent per class (costs tokens)")
+    s.add_argument("--provider")
+    s.add_argument("--case", action="append", help="restrict to case name(s)")
+    s.add_argument("--max-steps", type=int, default=12)
+    s.add_argument("--max-minutes", type=float, default=3.0)
+    s.add_argument("--keep", action="store_true", help="keep per-case transcripts (model track)")
+    s.add_argument("--json", help="write the scorecard JSON here")
+    s.add_argument("--markdown", help="write the scorecard Markdown here")
+    s.set_defaults(func=cmd_bench)
+
+    s = sub.add_parser("doctor", help="environment checks")
+    s.set_defaults(func=cmd_doctor)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.cmd == "oracle" and args.action == "run" and not args.name:
+        print("usage: hx oracle run <name>", file=sys.stderr)
+        return 2
+    return args.func(args)

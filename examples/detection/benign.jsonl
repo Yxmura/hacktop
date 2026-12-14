@@ -1,0 +1,2 @@
+{"ts": 3, "event": {"EventID": "1", "Hostname": "ws-01", "User": "alice", "CommandLine": "ipconfig /all"}}
+{"ts": 4, "event": {"EventID": "1", "Hostname": "ws-03", "User": "carol", "CommandLine": "netstat -an"}}

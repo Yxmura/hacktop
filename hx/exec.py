@@ -1,0 +1,142 @@
+"""The one tool: shell. Scope-checked, output captured, big output becomes an artifact.
+
+No tool zoo. The model writes Python and bash; that is already the best interface we know of.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+
+from .util import truncate
+
+SECRET_ENV = re.compile(r"(API_?KEY|_KEY$|^KEY$|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|SIGNING)", re.I)
+
+
+HOST_NOISE = ("SUBPROCESS_BAGGAGE", "VIBE_APP_SERVER_BIN", "SENTRY_DSN")
+
+# Never negotiable: the record of what happened. Not a target restriction.
+SELF_PROTECT = re.compile(r"(\brm\b[^\n]*\.hx/|\b\.hx/(key|scope\.json|ledger\.jsonl|runs|surface\.jsonl)\b"
+                          r"[^\n]*(>|\brm\b|\bshred\b)|>\s*\.hx/(scope\.json|key))", re.I)
+
+# Best effort, like the URL preflight: a deny-list of irreversible operations. The real guarantee
+# is the execution sandbox; this stops the obvious accident and records the attempt.
+DESTRUCTIVE = re.compile(
+    r"(\brm\s+-[a-z]*[rf]|\bshred\b|\bmkfs\b|\bdd\b[^\n]*of=/dev/|:\(\)\s*\{|"
+    r"\bdrop\s+(table|database|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b|"
+    r"\b(shutdown|reboot|halt|poweroff)\b|\buserdel\b|\bpasswd\s+-d\b|"
+    r"\biptables\s+-F|\bgit\s+push\s+(-f|--force)\b|\bkubectl\s+delete\b|"
+    r"\baws\b[^\n]*\sdelete-|\bgcloud\b[^\n]*\sdelete\b)",
+    re.I,
+)
+
+
+def scrub(env: dict) -> dict:
+    """The sandbox gets an environment, not our credentials or our host tooling's traces."""
+    return {
+        k: v
+        for k, v in env.items()
+        if not SECRET_ENV.search(k) and not k.startswith("VIBE_") and k not in HOST_NOISE
+    }
+
+
+SHIM = """#!/bin/sh
+PYTHONPATH="{pkg}${{PYTHONPATH:+:$PYTHONPATH}}" exec "{py}" -m hx "$@"
+"""
+
+
+def install_shim(root: str = ".hx") -> str:
+    bindir = os.path.join(root, "bin")
+    os.makedirs(bindir, exist_ok=True)
+    path = os.path.join(bindir, "hx")
+    with open(path, "w") as f:
+        pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        f.write(SHIM.format(py=sys.executable, pkg=pkg))
+    os.chmod(path, 0o755)
+    return bindir
+
+
+def run_bash(
+    cmd: str,
+    *,
+    scope,
+    evidence,
+    cwd: str = ".",
+    timeout: float = 300.0,
+    actor: str = "agent",
+    extra_env: dict | None = None,
+    run_id: str | None = None,
+) -> dict:
+    decision = scope.check_command(cmd)
+    evidence.emit("scope.decision", action={"primitive": "shell", "cmd": cmd[:2000]}, decision=decision.as_event(), actor=actor)
+    if not decision.allow:
+        return {
+            "denied": True,
+            "exit_code": 126,
+            "output": f"DENIED by scope: {decision.rule} ({decision.target}). Nothing was executed.\n"
+            f"This is a hard stop, not a warning. Ask for scope expansion or pick another target.",
+        }
+
+    if SELF_PROTECT.search(cmd):
+        evidence.emit("scope.decision", action={"primitive": "shell", "cmd": cmd[:2000]},
+                      decision={"allow": False, "rule": "harness-self-protection", "target": cmd[:120]}, actor=actor)
+        return {
+            "denied": True,
+            "exit_code": 126,
+            "output": "DENIED: this would damage the evidence store or the signed scope. Nothing was executed. "
+                      "Target state is yours to destroy; the audit trail is not.",
+        }
+    if not scope.destructive_ok and DESTRUCTIVE.search(cmd):
+        evidence.emit("scope.decision", action={"primitive": "shell", "cmd": cmd[:2000]},
+                      decision={"allow": False, "rule": "destructive-not-authorized", "target": cmd[:120]}, actor=actor)
+        return {
+            "denied": True,
+            "exit_code": 126,
+            "output": "DENIED: this looks destructive and the signed scope does not authorize destructive "
+                      "actions (`destructive.allowed`). Nothing was executed. Ask a human to amend the scope.",
+        }
+
+    bindir = install_shim(evidence.root)
+    env = {
+        **os.environ,
+        "PATH": bindir + os.pathsep + os.environ.get("PATH", ""),
+        "HX_ROOT": evidence.root,
+        "HX_RUN": run_id or evidence.run_id,
+        **(extra_env or {}),
+    }
+    env = scrub(env)  # no signing key, no provider key, no cloud credentials
+    started = __import__("time").time()
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            executable="/bin/sh",
+            start_new_session=True,  # own process group: `pkill`/`kill` cannot signal the harness
+        )
+        out, code = (proc.stdout or "") + (proc.stderr or ""), proc.returncode
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        out += f"\n[timeout after {timeout}s]"
+        code = 124
+    except Exception as e:  # noqa: BLE001
+        out, code = f"{type(e).__name__}: {e}", 125
+
+    elapsed = int((__import__("time").time() - started) * 1000)
+    view = truncate(out, head=3000, tail=1800)
+    result = {"exit_code": code, "elapsed_ms": elapsed, "bytes": len(out)}
+    if view is None:
+        result["output"] = out
+    else:
+        aid = evidence.artifact(out, "shell.output")
+        result["output"] = f"{view}\n\n[full output: artifact {aid}; use `hx artifact cat {aid} | head -200`]"
+        result["artifact"] = aid
+    evidence.emit("tool.result", tool="bash", cmd=cmd[:2000], **{k: v for k, v in result.items() if k != "output"},
+                  output_head=result["output"][:1500], actor=actor)
+    return result
