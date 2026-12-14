@@ -1,0 +1,46 @@
+{
+  "allowed_tool_classes": [
+    "recon",
+    "http",
+    "browser"
+  ],
+  "data_handling": {
+    "pii": "redact",
+    "retention_days": 30
+  },
+  "deny": [
+    "169.254.169.254/32",
+    "fd00:ec2::254/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16"
+  ],
+  "destructive": {
+    "allowed": true,
+    "notes": "authorized offensive work defaults to allowed; set false for clients that forbid state-changing actions (production-sensitive engagements)"
+  },
+  "engagement": {
+    "authorization": {
+      "doc_hash": null,
+      "signer": "local-dev",
+      "valid_from": null,
+      "valid_to": null
+    },
+    "id": "eng_local",
+    "notes": "local lab only; replace with a signed authorization before any real target"
+  },
+  "identities": {},
+  "sig": "c62cbd095e9f7b9d0bef1087d2b2c3eca3222bbc534ceddcf1d272b8bdd404aa",
+  "targets": [
+    {
+      "host": "127.0.0.1",
+      "methods": [
+        "*"
+      ],
+      "paths": [
+        "/*"
+      ],
+      "port": 33563
+    }
+  ]
+}

@@ -50,7 +50,8 @@ Run the same against `python3 lab/app.py --port 8080 --patched` and every oracle
 | loop | model, one tool, hard step/budget/no-progress stops, everything logged | `hx/loop.py` |
 
 Oracles shipped: `idor.differential` (A), `ssrf.oob` (A/B), `xss.execute` (A, real browser),
-`http.diff` (B), `detection.replay` (A, defensive).
+`state.delta` (A, the general primitive for logic and mass-assignment bugs), `http.diff` (B),
+`detection.replay` (A, defensive).
 
 ## Proof you can check
 
@@ -60,16 +61,16 @@ Every harness claims it finds real bugs and invents none. This one publishes the
 make check     # 87 tests + the bench below, ~60s, no model, no network, no cost
 ```
 
-`hx bench` seeds **eleven bug classes** in `lab/app.py`, each with a **patched twin** that removes
-exactly that bug, three **decoys** that look broken and aren't, and two **gate** cases:
+`hx bench` seeds **twelve bug classes** in `lab/app.py`, each with a **patched twin** that removes
+exactly that bug, four **decoys** that look broken and aren't, and three **gate** cases:
 
 ```
-- oracle cases: 16 (11 seeded, 3 decoys, 2 gates)
-- seeded bugs detected: 11/11 (100%)
-- patched twins refused: 11/11 (100%)
-- ledger gate (differential signals refused as findings): 2/2
+- oracle cases: 19 (12 seeded, 4 decoys, 3 gates)
+- seeded bugs detected: 12/12 (100%)
+- patched twins refused: 12/12 (100%)
+- ledger gate (differential signals refused as findings): 3/3
 - false positives (proven where nothing was seeded): 0
-- sound cases: 16/16 in 9s
+- sound cases: 19/19 in 9s
 ```
 
 Two rules make that table mean something:
