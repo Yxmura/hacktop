@@ -107,6 +107,10 @@ class Policy:
                 403, ("hacktop egress: denied (%s)\n" % rule).encode(), {"content-type": "text/plain"}
             )
 
+    def _write_har(self):
+        with open(HAR, "w") as f:
+            json.dump({"log": {"version": "1.2", "creator": {"name": "hacktop"}, "entries": self.flows}}, f)
+
     def response(self, flow):
         if len(self.flows) < 2000:
             r, s = flow.request, flow.response
@@ -119,10 +123,11 @@ class Policy:
                              "headers": [{"name": k, "value": v} for k, v in s.headers.items()],
                              "content": {"size": len(s.content or b""), "text": s.get_text()[:4000]}},
             })
+            # Flush per response: terminate() on Windows kills mitmdump without done().
+            self._write_har()
 
     def done(self):
-        with open(HAR, "w") as f:
-            json.dump({"log": {"version": "1.2", "creator": {"name": "hacktop"}, "entries": self.flows}}, f)
+        self._write_har()
 
 
 addons = [Policy()]
@@ -212,4 +217,7 @@ class MitmProxy:
 
     def env(self) -> dict:
         url = f"http://127.0.0.1:{self.port}"
-        return {"HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url, "NO_PROXY": ""}
+        return {
+            "HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url,
+            "NO_PROXY": "", "no_proxy": "",
+        }

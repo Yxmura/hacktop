@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 
@@ -43,7 +45,7 @@ def scrub(env: dict) -> dict:
 
 
 SHIM = """#!/bin/sh
-PYTHONPATH="{pkg}${{PYTHONPATH:+:$PYTHONPATH}}" exec "{py}" -m hx "$@"
+MSYS_NO_PATHCONV=1 PYTHONPATH="{pkg}" exec "{py}" -m hx "$@"
 """
 
 
@@ -109,15 +111,28 @@ def run_bash(
     env = scrub(env)  # no signing key, no provider key, no cloud credentials
     started = __import__("time").time()
     try:
+        argv = ["/bin/sh", "-c", cmd]
+        if os.name == "nt":
+            shell = shutil.which("bash") or shutil.which("sh")
+            if not shell:
+                raise FileNotFoundError("no POSIX shell found on PATH; install Git Bash or sh")
+            exports = []
+            for upper in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+                lower = upper.lower()
+                if upper in env or lower in env:
+                    quoted = shlex.quote(env.get(upper, env.get(lower, "")))
+                    exports.append(f"{upper}={quoted} {lower}={quoted}")
+            if exports:
+                # Windows environment keys are case-insensitive; the POSIX shell's are not.
+                cmd = f"export {' '.join(exports)}; {cmd}"
+            argv = [shell, "-c", cmd]
         proc = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
             cwd=cwd,
             env=env,
             capture_output=True,
             text=True,
             timeout=timeout,
-            executable="/bin/sh",
             start_new_session=True,  # own process group: `pkill`/`kill` cannot signal the harness
         )
         out, code = (proc.stdout or "") + (proc.stderr or ""), proc.returncode

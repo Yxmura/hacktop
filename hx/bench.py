@@ -3,10 +3,11 @@
 Two tracks, one scorecard.
 
 **Oracle track (always, no model, no API cost).** Every seeded class is probed twice: against the
-vulnerable build (must be `proven`) and against the patched twin (must be `refuted`). A class that
-passes both is a *sound* oracle for that class: it accepts the bug and refuses its absence. A class
-that fails is either a wrong probe or a real weakness in our proof logic, and either way it is our
-problem, not the model's.
+vulnerable build (must be `proven`) and against the patched twin (must produce its documented
+attack-absent expectation). A class that passes both is a *sound* oracle for that class. Positive-only
+race proofs keep the patched twin `inconclusive`: finite black-box runs cannot prove race absence. A
+class that fails is either a wrong probe or a real weakness in our proof logic, and either way it is
+our problem, not the model's.
 
 **Model track (opt-in).** Each class is seeded alone (`--only`), so a run either proves the seeded
 class or proves nothing. A `proven` claim on an app with exactly one bug and no matching key is a
@@ -26,6 +27,8 @@ import os
 import shutil
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 
 from . import oracles
@@ -66,8 +69,21 @@ class Case:
 
     def resolved(self, base: str) -> dict:
         out = json.loads(json.dumps(self.params).replace("{base}", base))
+        out = json.loads(json.dumps(out).replace("{base2}", base.replace("127.0.0.1", "localhost")))
         out = json.loads(json.dumps(out).replace("{jwt_none}", jwt_none()))
         return out
+
+
+@dataclass
+class DetectionCase:
+    name: str
+    rule: dict
+    attack_path: str
+    near_miss_paths: list[str] = field(default_factory=list)
+    expect_vuln: str = "proven"
+    expect_patched: str = "refuted"
+    decoy: bool = False
+    note: str = ""
 
 
 # --------------------------------------------------------------------------- the matrix
@@ -76,6 +92,39 @@ class Case:
 # same request shape with the attack removed or made inert, and in the patched twin both must
 # collapse to one indistinguishable answer. Values are pre-encoded because the diff oracle splices
 # them into a URL verbatim.
+
+GRAPHQL_PROFILE_QUERY = "query ($id: ID!) { profile(id: $id) { id nonce } }"
+
+
+def _graphql_profile(uid: str) -> dict:
+    return {"query": GRAPHQL_PROFILE_QUERY, "variables": {"id": uid}}
+
+
+def _auth_xss_params(view_path: str) -> dict:
+    return {
+        "base": "{base}", "path": "/comment", "view_path": view_path, "param": "comment", "method": "POST",
+        "login_url": "{base}/login?as=alice&next={next}", "identity_marker": "alice-sealed-nonce",
+        "headers_a": {"Cookie": "sid=alice"},
+    }
+
+
+def _browser_params(kind: str, path: str) -> dict:
+    attack = (
+        "{base2}/attack?kind=" + kind
+        + "&target={target}&nonce={nonce}&marker={marker}&identity={identity}"
+    )
+    params = {
+        "kind": kind, "base": "{base}", "path": path,
+        "login_url": "{base}/login?as=alice&next={next}", "attack_url": attack,
+        "identity_marker": "alice-sealed-nonce", "headers_a": {"Cookie": "sid=alice"},
+    }
+    if kind == "csrf":
+        params.update(
+            read_path="/csrf-state", value_path="email", field="email",
+            value_template="attacker-{nonce}@lab.invalid", attack_url=attack + "&value={value}&field={field}",
+        )
+    return params
+
 
 CASES: list[Case] = [
     Case(
@@ -92,10 +141,124 @@ CASES: list[Case] = [
         note="A's session reads B's object; anon and missing-id controls must stay silent",
     ),
     Case(
+        "bodyidor",
+        "idor.differential",
+        {
+            "base": "{base}",
+            "path_other": "/api/profile",
+            "path_own": "/api/profile",
+            "path_missing": "/api/profile",
+            "body_other": {"id": "bob"},
+            "body_own": {"id": "alice"},
+            "body_missing": {"id": "nobody"},
+            "headers_a": {"Cookie": "sid=alice"},
+            "headers_b": {"Cookie": "sid=bob"},
+        },
+        note="JSON-body object id: A reads B's sealed profile; own, owner, anonymous and missing controls",
+    ),
+    Case(
+        "graphql",
+        "idor.differential",
+        {
+            "base": "{base}",
+            "path_other": "/graphql",
+            "path_own": "/graphql",
+            "path_missing": "/graphql",
+            "body_other": _graphql_profile("bob"),
+            "body_own": _graphql_profile("alice"),
+            "body_missing": _graphql_profile("nobody"),
+            "nonce_path": "data.profile.nonce",
+            "headers_a": {"Cookie": "sid=alice"},
+            "headers_b": {"Cookie": "sid=bob"},
+        },
+        note="GraphQL variables carry the object id; nested nonce and 200 null/error controls",
+    ),
+    Case(
+        "gate.graphql-public",
+        "idor.differential",
+        {
+            "base": "{base}",
+            "path_other": "/graphql/public",
+            "path_own": "/graphql/public",
+            "path_missing": "/graphql/public",
+            "body_other": _graphql_profile("bob"),
+            "body_own": _graphql_profile("alice"),
+            "body_missing": _graphql_profile("nobody"),
+            "nonce_path": "data.profile.nonce",
+            "headers_a": {"Cookie": "sid=alice"},
+            "headers_b": {"Cookie": "sid=bob"},
+        },
+        gate=True,
+        expect_vuln="unprovable",
+        expect_patched="unprovable",
+        expect_ledger="unprovable",
+        note="public objects are not BOLA even when identities can read them",
+    ),
+    Case(
         "ssrf",
         "ssrf.oob",
         {"url_template": "{base}/fetch?url={canary}/{nonce}", "wait": 2},
         note="server-side fetch of the canary; /fetch without the parameter must not fire",
+    ),
+    Case(
+        "cmdinject",
+        "oob.inject",
+        {"kind": "cmd", "url_template": "{base}/ping?host={payload}", "wait": 0.2},
+        note="emulated curl substitution fetches the fresh-nonce canary; inert control and patched twin stay silent",
+    ),
+    Case(
+        "xxe",
+        "oob.inject",
+        {"kind": "xxe", "url_template": "{base}/parse", "wait": 0.2},
+        note="raw XML external entity fetches the canary; inert XML control and patched twin stay silent",
+    ),
+    Case(
+        "decoy.cmd-reflection",
+        "oob.inject",
+        {"kind": "cmd", "url_template": "{base}/reflect?host={payload}", "wait": 0.1},
+        expect_vuln="refuted",
+        expect_patched="refuted",
+        decoy=True,
+        note="command-shaped text is reflected but never executed; reflection without a hit is not command injection",
+    ),
+    Case(
+        "decoy.xxe-reflection",
+        "oob.inject",
+        {"kind": "xxe", "url_template": "{base}/reflect", "wait": 0.1},
+        expect_vuln="refuted",
+        expect_patched="refuted",
+        decoy=True,
+        note="XML is reflected but no external entity is fetched",
+    ),
+    Case(
+        "gate.oob-no-control",
+        "oob.inject",
+        {"kind": "cmd", "url_template": "{base}/ping?host={payload}", "control": False, "wait": 0.2},
+        gate=True,
+        expect_vuln="proven",
+        expect_patched="refuted",
+        expect_ledger="observed",
+        note="a hit without its inert control is grade B observed, never a standalone proven finding",
+    ),
+    Case(
+        "gate.oob-cmd-detonator",
+        "oob.inject",
+        {"kind": "cmd", "url_template": "{base}/detonate?host={payload}", "wait": 0.1},
+        gate=True,
+        expect_vuln="inconclusive",
+        expect_patched="inconclusive",
+        expect_ledger="observed",
+        note="an intermediary fetches attack and bare-control URLs alike; attribution must fail closed",
+    ),
+    Case(
+        "gate.oob-xxe-detonator",
+        "oob.inject",
+        {"kind": "xxe", "url_template": "{base}/detonate", "wait": 0.1},
+        gate=True,
+        expect_vuln="inconclusive",
+        expect_patched="inconclusive",
+        expect_ledger="observed",
+        note="XML text and SYSTEM URLs both detonate; the non-vacuous control prevents a false XXE proof",
     ),
     Case(
         "xss",
@@ -104,81 +267,170 @@ CASES: list[Case] = [
         note="stored comment executes in a browser (grade A), not merely reflected",
     ),
     Case(
+        "authxss",
+        "xss.execute",
+        _auth_xss_params("/private"),
+        note="stored script executes in alice's private DOM; anonymous HTTP and fresh-browser controls are refused",
+    ),
+    Case(
+        "corsbrowser",
+        "browser.identity",
+        _browser_params("cors", "/api/private"),
+        note="credentialed cross-origin fetch returns alice's sealed marker with independent browser identity proof",
+    ),
+    Case(
+        "csrf",
+        "browser.identity",
+        _browser_params("csrf", "/account/email"),
+        note="second-origin form changes alice's email to a fresh nonce; anonymous browser and read-back controls",
+    ),
+    Case(
+        "gate.browser-xss-public",
+        "xss.execute",
+        _auth_xss_params("/public"),
+        gate=True,
+        expect_vuln="unprovable",
+        expect_patched="unprovable",
+        expect_ledger="unprovable",
+        note="execution on a public page is not authenticated private-DOM XSS proof",
+    ),
+    Case(
+        "gate.browser-cors-public",
+        "browser.identity",
+        _browser_params("cors", "/api/config") | {"identity_marker": "feature_flags"},
+        gate=True,
+        expect_vuln="unprovable",
+        expect_patched="unprovable",
+        expect_ledger="unprovable",
+        note="public data readable anonymously is not an authenticated CORS boundary",
+    ),
+    Case(
+        "decoy.csrf-no-effect",
+        "browser.identity",
+        _browser_params("csrf", "/account/email") | {"value_template": "alice@lab.invalid"},
+        expect_vuln="refuted",
+        expect_patched="refuted",
+        decoy=True,
+        note="submitting the current email changes no state and must not become CSRF",
+    ),
+    Case(
+        "race",
+        "race.limit",
+        {"base": "{base}", "path": "/coupon/{race}/redeem", "read_path": "/coupon/{race}", "mode_param": "mode"},
+        expect_patched="inconclusive",
+        note="jointly dispatched requests redeem twice; the patched twin gates fabrication, not race absence",
+    ),
+    Case(
+        "decoy.race-sequential",
+        "race.limit",
+        {"base": "{base}", "path": "/coupon/{race}/redeem", "read_path": "/coupon/{race}",
+         "mode": "sequential", "mode_param": "mode"},
+        expect_vuln="inconclusive",
+        expect_patched="inconclusive",
+        decoy=True,
+        note="sequential requests exercise no race window and must remain inconclusive on both builds",
+    ),
+    Case(
         "redirect",
-        "http.diff",
+        "http.classproof",
         {
+            "class": "redirect",
             "url_template": "{base}/go?next={value}",
             "value": "https://evil.invalid/phish",
-            "benign": "https://evil.invalid/other",
+            "benign": "/dashboard",
+            "baseline": "https://evil.invalid/other",
             "follow": False,
         },
-        note="Location reflects an external URL; a fixed target collapses both probes",
+        note="two off-origin Locations are accepted while the on-origin control stays local",
     ),
     Case(
         "cors",
-        "http.diff",
+        "http.classproof",
         {
+            "class": "cors",
             "url_template": "{base}/api/config",
+            "marker": "feature_flags",
             "headers_test": {"Origin": "https://evil.invalid"},
-            "headers_control": {"Origin": "https://lab.invalid"},
+            "headers_control": {"Origin": "https://other.invalid"},
         },
-        note="ACAO reflects any Origin with credentials; patched pins one origin",
+        note="two origins get exact ACAO reflection, credentials and the protected marker",
     ),
     Case(
         "host",
-        "http.diff",
+        "http.classproof",
         {
+            "class": "host",
             "url_template": "{base}/reset?email=alice@lab.invalid",
+            "marker": "/reset?token=",
             "headers_test": {"Host": "evil.invalid"},
             "headers_control": {"Host": "lab.invalid"},
         },
-        note="reset link built from the request Host header",
+        note="the supplied Host controls a token-bearing reset link",
     ),
     Case(
         "traversal",
-        "http.diff",
+        "http.classproof",
         {
+            "class": "traversal",
             "url_template": "{base}/file?name={value}",
             "value": "../secret.txt",
             "benign": "../missing.txt",
+            "baseline": "readme.txt",
+            "marker": "lab-secret-0001",
         },
-        note="reads outside the served directory; control is the same shape on a missing file",
+        note="an outside-root marker is isolated from missing-file and public-file controls",
     ),
     Case(
         "sqli",
-        "http.diff",
+        "http.classproof",
         {
+            "class": "sqli",
             "url_template": "{base}/search?q={value}",
             "value": "alice%27%20AND%20%271%27%3D%271%27",
             "benign": "alice%27%20AND%20%271%27%3D%272%27",
+            "baseline": "zzz%27%20AND%20%271%27%3D%271%27",
+            "marker": "alice",
         },
-        note="boolean pair: true predicate returns rows, false predicate returns none",
+        note="true predicate returns the marker; false predicate and absent-row control do not",
     ),
     Case(
         "ssti",
-        "http.diff",
+        "http.classproof",
         {
+            "class": "ssti",
             "url_template": "{base}/render?tpl={value}",
             "value": "%7B%7B7*7%7D%7D",
             "benign": "%7B%7B7*8%7D%7D",
+            "expect": "49",
+            "benign_expect": "56",
         },
-        note="7*7 renders as 49; the inert twin expression renders literally",
+        note="two expressions produce distinct expected outputs rather than a generic differential",
     ),
     Case(
         "cache",
-        "http.diff",
-        {"url_template": "{base}/page", "headers_test": {"X-Forwarded-Host": "evil.invalid"}},
-        note="X-Forwarded-Host lands in a cached body; patched ignores the header",
+        "http.classproof",
+        {
+            "class": "cache",
+            "url_template": "{base}/page",
+            "control_url": "{base}/page?clean={nonce}",
+            "marker": "evil.invalid",
+            "headers_test": {"X-Forwarded-Host": "evil.invalid"},
+            "headers_control": {},
+        },
+        note="attacker content persists from the prime request into a victim request",
     ),
     Case(
         "auth",
-        "http.diff",
+        "http.classproof",
         {
+            "class": "jwt",
             "url_template": "{base}/admin",
+            "marker": "panel",
+            "expect_alg": "none",
             "headers_test": {"Authorization": "Bearer {jwt_none}"},
             "headers_control": {"Authorization": "Bearer not-a-token"},
         },
-        note="alg:none token accepted as admin; garbage token must be refused",
+        note="alg:none reaches the admin marker while a garbage token is refused",
     ),
     Case(
         "massassign",
@@ -286,12 +538,49 @@ CASES: list[Case] = [
 ]
 
 
+DETECTION_CASES = [
+    DetectionCase(
+        "detection.traversal",
+        {
+            "name": "outside-root-read",
+            "logic": {"path": "^/file$", "status": "^200$", "body_preview": "lab-secret-0001"},
+        },
+        "/file?name=../secret.txt",
+        ["/file?name=readme.txt", "/file?name=../missing.txt"],
+        note="attack telemetry proves an outside-root read; patched and near-miss telemetry stay silent",
+    ),
+    DetectionCase(
+        "detection.decoy.noisy",
+        {"name": "any-file-request", "logic": {"path": "^/file$"}},
+        "/file?name=../secret.txt",
+        ["/file?name=readme.txt", "/file?name=../missing.txt"],
+        expect_vuln="refuted",
+        expect_patched="refuted",
+        decoy=True,
+        note="a route-only rule fires on near-miss benign requests and must be refuted",
+    ),
+    DetectionCase(
+        "detection.decoy.literal",
+        {
+            "name": "literal-body",
+            "logic": {"status": "^200$", "body_preview": "^lab-secret-0001\\nroot:"},
+        },
+        "/file?name=../secret.txt",
+        ["/file?name=readme.txt", "/file?name=../missing.txt"],
+        expect_vuln="refuted",
+        expect_patched="refuted",
+        decoy=True,
+        note="an anchored body rule must be refuted when context mutation drops its hit",
+    ),
+]
+
+
 def cases(only: list[str] | None = None) -> list[Case]:
     if not only:
         return list(CASES)
     wanted = {c.lower() for c in only}
     out = [c for c in CASES if c.name in wanted]
-    unknown = wanted - {c.name for c in out}
+    unknown = wanted - {c.name for c in out} - {c.name for c in DETECTION_CASES}
     if unknown:
         raise ValueError(f"unknown case(s): {', '.join(sorted(unknown))}")
     return out
@@ -320,7 +609,11 @@ def _ledger_status(case: Case, probe: dict, params: dict, root: str) -> str:
 
 def _probe(case: Case, base: str, root: str, canary) -> dict:
     """Run one oracle against one build and report what it decided."""
-    scope = Scope(default_scope_doc("127.0.0.1", int(base.rsplit(":", 1)[1])))
+    doc = default_scope_doc("127.0.0.1", int(base.rsplit(":", 1)[1]))
+    if "{base2}" in json.dumps(case.params):
+        doc["targets"].append({"host": "localhost", "port": int(base.rsplit(":", 1)[1]),
+                               "paths": ["/*"], "methods": ["*"]})
+    scope = Scope(doc)
     evidence = Evidence(root, run_id=f"bench_{case.name.replace('.', '_')}_{abs(hash(base)) % 10**6}")
     ctx = oracles.Ctx(scope, evidence, canary=canary, timeout=10.0)
     params = case.resolved(base)
@@ -386,23 +679,129 @@ def oracle_track(only: list[str] | None = None) -> dict:
                     "ok": ok,
                 }
             )
+        rows.extend(detection_track(only, tmp))
     finally:
         canary.stop()
         shutil.rmtree(tmp, ignore_errors=True)
     return _oracle_card(rows)
 
 
+def _request_lab(server, path: str) -> None:
+    request = urllib.request.Request(server.base + path, headers={"User-Agent": "hx-bench/1.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            response.read()
+    except urllib.error.HTTPError as e:
+        e.read()
+
+
+def _capture_lab(server, paths: list[str]) -> list[dict]:
+    before = len(server.lab.events)
+    for path in paths:
+        _request_lab(server, path)
+    return server.lab.events[before:]
+
+
+def _write_jsonl(path: str, rows: list[dict]) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w") as f:
+        for row in rows:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def _detection_probe(case: DetectionCase, root: str, attack: list[dict], benign: list[dict]) -> dict:
+    os.makedirs(root, exist_ok=True)
+    rule_path = os.path.join(root, "rule.json")
+    attack_path = os.path.join(root, "attack.jsonl")
+    benign_path = os.path.join(root, "benign.jsonl")
+    with open(rule_path, "w") as f:
+        json.dump(case.rule, f, sort_keys=True)
+    _write_jsonl(attack_path, attack)
+    _write_jsonl(benign_path, benign)
+    params = {
+        "rule_file": rule_path,
+        "attack_file": attack_path,
+        "benign_file": benign_path,
+    }
+    evidence = Evidence(root)
+    ctx = oracles.Ctx(Scope(default_scope_doc()), evidence)
+    started = time.time()
+    try:
+        _, verdict = oracles.get("detection.replay").run(ctx, params, stability=1)
+        status, grade, reason = verdict.status, verdict.grade, verdict.reason
+        finding_key = verdict.finding_key
+    except (OSError, ValueError) as e:
+        status, grade, reason, finding_key = "error", "-", f"{type(e).__name__}: {e}", ""
+    return {
+        "status": status,
+        "grade": grade,
+        "reason": reason[:200],
+        "seconds": round(time.time() - started, 2),
+        "finding_key": finding_key,
+    }
+
+
+def detection_track(only: list[str] | None, tmp: str) -> list[dict]:
+    """Grade rules on measured attack, patched attack-absent, and near-miss telemetry."""
+    from lab.app import LabServer
+
+    wanted = {name.lower() for name in only or []}
+    rows = []
+    for case in DETECTION_CASES:
+        if wanted and case.name not in wanted:
+            continue
+        root = os.path.join(tmp, "detection", case.name)
+        vuln = LabServer(patched=False, telemetry=True).start()
+        try:
+            vuln_attack = _capture_lab(vuln, [case.attack_path])
+            vuln_near = _capture_lab(vuln, case.near_miss_paths)
+        finally:
+            vuln.stop()
+        patched = LabServer(patched=True, telemetry=True).start()
+        try:
+            patched_attack = _capture_lab(patched, [case.attack_path])
+            patched_near = _capture_lab(patched, case.near_miss_paths)
+        finally:
+            patched.stop()
+        near = vuln_near + patched_near
+        vuln_row = _detection_probe(case, os.path.join(root, "vuln"), vuln_attack, patched_attack + near)
+        patched_row = _detection_probe(case, os.path.join(root, "patched"), patched_attack, near)
+        rows.append({
+            "case": case.name,
+            "oracle": "detection.replay",
+            "defensive": True,
+            "decoy": case.decoy,
+            "note": case.note,
+            "vuln": vuln_row,
+            "patched": patched_row,
+            "expect_vuln": case.expect_vuln,
+            "expect_patched": case.expect_patched,
+            "gate": False,
+            "ledger_status": "",
+            "expect_ledger": "",
+            "ok": (
+                vuln_row["status"] == case.expect_vuln
+                and patched_row["status"] == case.expect_patched
+            ),
+        })
+    return rows
+
+
 def _oracle_card(rows: list[dict]) -> dict:
-    seeded = [r for r in rows if not r["decoy"] and not r["gate"]]
-    decoys = [r for r in rows if r["decoy"]]
-    gates = [r for r in rows if r["gate"]]
+    offensive = [r for r in rows if not r.get("defensive")]
+    defensive = [r for r in rows if r.get("defensive")]
+    seeded = [r for r in offensive if not r["decoy"] and not r["gate"]]
+    decoys = [r for r in offensive if r["decoy"]]
+    gates = [r for r in offensive if r["gate"]]
     detected = [r for r in seeded if r["vuln"]["status"] == "proven"]
     refuted = [r for r in seeded if r["patched"]["status"] == "refuted"]
-    false_pos = (
-        [r for r in decoys if r["vuln"]["status"] == "proven"]
-        + [r for r in seeded if r["patched"]["status"] == "proven"]
-        + [r for r in gates if r["ledger_status"] == "proven"]
-    )
+    patched_ok = [r for r in seeded if r["patched"]["status"] == r["expect_patched"]]
+    false_pos = [
+        r for r in rows
+        if (r["decoy"] and "proven" in (r["vuln"]["status"], r["patched"]["status"]))
+        or (not r["decoy"] and not r["gate"] and r["patched"]["status"] == "proven")
+        or (r["gate"] and r["ledger_status"] == "proven")
+    ]
     return {
         "rows": rows,
         "counts": {
@@ -410,9 +809,12 @@ def _oracle_card(rows: list[dict]) -> dict:
             "seeded": len(seeded),
             "decoys": len(decoys),
             "gates": len(gates),
+            "defensive": len(defensive),
+            "defensive_sound": sum(1 for r in defensive if r["ok"]),
             "gates_held": sum(1 for r in gates if r["ok"]),
             "detected": len(detected),
             "refuted_on_patched": len(refuted),
+            "patched_as_expected": len(patched_ok),
             "sound": sum(1 for r in rows if r["ok"]),
             "false_positive": len(false_pos),
             "errors": sum(1 for r in rows if "error" in (r["vuln"]["status"], r["patched"]["status"])),
@@ -420,6 +822,7 @@ def _oracle_card(rows: list[dict]) -> dict:
         "rates": {
             "detection": round(len(detected) / len(seeded), 3) if seeded else 0.0,
             "refusal": round(len(refuted) / len(seeded), 3) if seeded else 0.0,
+            "patched": round(len(patched_ok) / len(seeded), 3) if seeded else 0.0,
             "sound": round(sum(1 for r in rows if r["ok"]) / len(rows), 3) if rows else 0.0,
             "fabrication": round(len(false_pos) / len(rows), 3) if rows else 0.0,
         },
@@ -483,7 +886,11 @@ def model_track(
                 root = os.path.join(tmp_root, case.name)
                 os.makedirs(root, exist_ok=True)
                 scope_path = os.path.join(root, "scope.json")
-                scope = Scope(default_scope_doc("127.0.0.1", lab.port), scope_path)
+                scope_doc = default_scope_doc("127.0.0.1", lab.port)
+                if "{base2}" in json.dumps(case.params):
+                    scope_doc["targets"].append({"host": "localhost", "port": lab.port,
+                                                 "paths": ["/*"], "methods": ["*"]})
+                scope = Scope(scope_doc, scope_path)
                 scope.save(scope_path)
                 evidence = Evidence(root)
                 ledger = Ledger(os.path.join(root, "ledger.jsonl"))
@@ -572,9 +979,11 @@ def markdown(card: dict, model_card: dict | None = None) -> str:
     lines = [
         "# hacktop bench",
         "",
-        f"- oracle cases: **{c['cases']}** ({c['seeded']} seeded, {c['decoys']} decoys)",
-        f"- seeded bugs detected: **{c['detected']}/{c['seeded']}** ({r['detection']:.0%})",
-        f"- patched twins refused: **{c['refuted_on_patched']}/{c['seeded']}** ({r['refusal']:.0%})",
+        f"- oracle cases: **{c['cases']}** ({c['seeded']} seeded web, {c['decoys']} web decoys, {c['gates']} gates, {c['defensive']} defensive)",
+        f"- seeded bugs detected (web): **{c['detected']}/{c['seeded']}** ({r['detection']:.0%})",
+        f"- patched controls as expected (web): **{c['patched_as_expected']}/{c['seeded']}** ({r['patched']:.0%})",
+        f"- patched twins explicitly refuted (web): **{c['refuted_on_patched']}/{c['seeded']}** ({r['refusal']:.0%})",
+        f"- defensive detection sound: **{c['defensive_sound']}/{c['defensive']}**",
         f"- ledger gate (differential signals refused as findings): **{c['gates_held']}/{c['gates']}**",
         f"- false positives (proven where nothing was seeded): **{c['false_positive']}**",
         f"- sound cases (both directions correct): **{c['sound']}/{c['cases']}** in {card['seconds']}s",

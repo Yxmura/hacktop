@@ -2,6 +2,6 @@
   "name": "priv-whoami",
   "logic": {
     "EventID": "^1$",
-    "CommandLine": "whoami\\s+/priv"
+    "CommandLine": "whoami.*\\s+/priv"
   }
 }

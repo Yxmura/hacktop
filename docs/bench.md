@@ -4,26 +4,94 @@ Every harness claims it finds real bugs and doesn't invent fake ones. Almost non
 measurement for either. `hx bench` does two things, and only the second one costs money.
 
 ```bash
-hx bench                                   # free: grades the oracles, no model, ~9s
+hx bench                                   # free: grades the oracles, no model or API cost
 hx bench --model deepseek-v4-1-flash-1017 --provider mistral   # also grades the agent
 hx bench --case sqli --case xss --model ... --keep             # a slice, transcripts kept
 ```
 
 ## Track 1 — are the oracles sound? (free, deterministic)
 
-`lab/app.py` seeds eleven bug classes, each with a **patched twin** that removes exactly that bug,
-plus three **decoys** that look broken and cross no boundary. The bench probes every class twice:
+`lab/app.py` seeds twenty web bug classes, each with a **patched twin** that removes exactly that bug,
+plus eight web **decoys** and nine **gate** cases. Three defensive detection rows (one proof and two
+decoys) bring the matrix to **40 cases: 20 seeded web, 8 web decoys, 9 gates, 3 defensive**. Every case
+is probed twice:
 
-- vulnerable build → the oracle must return `proven`
-- patched twin → the same probe must return `refuted`
+- vulnerable build → the expected attack verdict (`proven` for seeded bugs, the documented control verdict otherwise)
+- patched twin → the expected attack-absent verdict; positive-only race proofs expect `inconclusive`
 
-A class that passes both is sound: it accepts the bug and refuses its absence. A class that fails is
-either a badly constructed probe or a hole in our proof logic. Either way it is our bug, not the
-model's, and the bench fails the build.
+A class that passes both is sound: it accepts the bug and matches its control expectation. Not every
+control claims absence; the race twin specifically gates fabrication. A class that fails is either a
+badly constructed probe or a hole in our proof logic. Either way it is our bug, not the model's, and
+the bench fails the build.
 
-Eleven classes: `idor`, `ssrf`, `xss`, `redirect`, `cors`, `host` (host-header injection),
-`traversal`, `sqli` (boolean), `ssti`, `cache` (X-Forwarded-Host poisoning), `auth` (alg:none).
-Decoys: version banner, verbose traceback, `robots.txt` advertising a 404.
+Twenty classes: `idor`, `bodyidor`, `graphql`, `ssrf`, `cmdinject`, `xxe`, `xss`, `authxss`,
+`corsbrowser`, `csrf`, `race`, `redirect`, `cors`, `host` (host-header injection), `traversal`, `sqli`
+(boolean), `ssti`, `cache` (cross-request X-Forwarded-Host poisoning), `auth` (alg:none), and `massassign`.
+Decoys: state and CSRF no-effect writes, sequential-only race requests, version banner, verbose
+traceback, `robots.txt` advertising a 404, and command/XML reflection without a fetch. Gates: unattributable state change, innocent files,
+innocent words, public GraphQL/browser-XSS/browser-CORS objects, an OOB hit without its control, and
+command/XML URL detonators that fire both arms.
+
+The latest free full run on 2026-12-24 (real Chrome 159) was **40/40 sound in 99.6s**: 20/20 seeded
+classes detected, 20/20 patched controls as expected, 19/20 patched twins explicitly refuted, 3/3
+defensive rows sound, 9/9 gates held, and zero false positives. Race is positive-only, so its patched
+control is expected `inconclusive` rather than refuted. Focused tranches were OOB 7/7 in 4.9s,
+authenticated browser 6/6 in 44.6s, and race 2/2 in 3.6s. After the Windows execution fixes, the
+full suite ran 146 tests in 221.2s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
+on Windows. All six focused race groups passed in 12.8s, and the twin proof passed five additional
+consecutive runs.
+
+`bodyidor` and `graphql` extend the existing IDOR oracle rather than adding a registry entry. REST
+uses a 404 missing control and 403 patched refusal; GraphQL uses explicit data-null missing and
+errors/null refusal responses with HTTP 200. Own, owner, anonymous, and missing controls are required.
+`nonce_path` selects the nested nonce and, with the endpoint, deterministically scopes the finding key;
+there is no free-text operation label. Body mode fails closed on truncated, aliased, or batched responses. The public GraphQL gate must remain
+`unprovable`. Aliases, batching, and query-cost analysis remain unsupported.
+
+`cmdinject` and `xxe` share `oob.inject`, one collector and one pure replayable predicate. The attack
+carries a fresh nonce to the HTTP canary; an automatic inert control carries a different nonce and a
+**bare canary URL** through the same request shape (XML text for XXE), without substitution or entity
+syntax. Grade A requires an attack hit inside the full post-request wait window, no control hit, no
+harness-User-Agent hit, and no nonce in the untruncated target response. Any HTTP control response,
+including 4xx/5xx, is usable; transport failure is not. Without a usable control the result caps at
+grade B/`observed`. Reflection-only routes must be `refuted`; a firing control, harness attribution,
+reflection with a hit, or truncation is `inconclusive`. Both `/detonate` gates fire attack and control
+URLs and must remain `inconclusive` on both twins. The command fixture emulates `curl` substitution
+with stdlib HTTP and never spawns a shell. The canary is HTTP-only and loopback by default: DNS
+exfiltration, external DTDs, and parameter entities are unsupported; off-host silence is `unprovable`.
+
+Authenticated browser proofs share `Ctx.browser`: standard-path Chrome/Chromium/Edge discovery, a fresh
+profile per arm, UTF-8 DOM decoding, and a per-launch scope proxy recording method, Origin and Referer.
+`authxss` extends `xss.execute` with a login redirect and sealed private-DOM marker; anonymous HTTP and
+browser controls are mandatory. `corsbrowser` and `csrf` share one `browser.identity` entry. Configured
+attack/control origins must differ from the target and match each other, and the pure verdict also
+requires allowed proxy decisions with the expected target, method and Origin for both arms. An independent
+`/identity-js` session marker distinguishes login failure from a patched refusal. CORS requires a fresh
+runtime result and the sealed marker in `pre#result`; CSRF requires an anonymous-unchanged control and an
+authenticated fresh-nonce state change read back over HTTP. Public-page gates and a no-effect CSRF decoy
+must not prove. Runtime attributes and result text must be absent from the recorded HTTP source;
+truncation is inconclusive. HTTPS CONNECT lacks method/Origin, so `browser.identity` is inconclusive
+there. The second-origin page must be tester-controlled, and `--no-sandbox` remains an explicit isolation
+limit rather than a claim of a browser jail.
+
+`race` and `decoy.race-sequential` share `race.limit`, one positive-only one-redemption predicate. Each
+attempt jointly dispatches two attack requests, then sends two sequential controls and two read-backs.
+The vulnerable lab uses a per-resource barrier to release both checks before either write; the patched
+twin holds one lock across check+write. Grade A proven requires exact 200/200 responses, count=2 with
+both distinct fresh tokens persisted, and a sequential 200/409 control preserving count=1. Duplicate or
+wrong tokens and invalid controls never prove. The oracle never emits `refuted`: sequential requests and
+an invariant-held concurrent run are `inconclusive/C`, because finite black-box runs cannot prove race
+absence. The patched twin therefore gates non-fabrication, not refusal. Client clocks do not decide the
+verdict. Two killable subprocesses share one dispatch time and one effective User-Agent across all six
+requests; request headers are recorded for replay. `mode_param` is off by default and, when enabled by
+the lab cases, is named as part of the tested configuration because it can confound attribution.
+
+Closed-loop rows use structured lab telemetry: `detection.traversal` must prove the attack and refuse
+patched/near-miss telemetry; `detection.decoy.noisy` must be refuted by near-miss false positives;
+`detection.decoy.literal` must be refuted when context mutation breaks an anchored body rule. Default
+identifier mutations exclude route-like `path`/`file` fields; callers can opt in explicitly for
+file-path telemetry. Defensive rows have their own soundness count and do not inflate web detection
+or patched-control rates.
 
 Why the twins matter: a benchmark of *planted* bugs alone cannot see a false positive, because
 "reported the planted bug" scores the same whether the proof was real or invented. Only the
@@ -35,6 +103,35 @@ Two probe-design rules, learned by breaking them:
   or the patched twin still differs and the benchmark lies about our own soundness.
 - Deterministic responses only. A random reset token per request makes every response unique and
   hides the differential the class is about; the token is derived from the email instead.
+
+## Class-specific proofs without a tool zoo
+
+`http.diff` still measures only a generic grade-B differential. Eight named classes now use
+`http.classproof`, one collector and one registry entry whose pure `decide()` dispatches on `class`.
+This keeps discovery small while making the acceptance predicate explicit and replayable:
+
+| `class` | grade-A acceptance predicate |
+|---|---|
+| `sqli` | A true predicate returns the marker; a false predicate and a true predicate on an absent row do not. |
+| `traversal` | An outside-root marker returns; missing-file and public-file controls do not contain it. |
+| `ssti` | Two expressions produce distinct expected outputs that were absent from the input expressions. |
+| `redirect` | Two arbitrary off-origin Locations are accepted while an on-origin control stays local. |
+| `cors` | Two origins get exact ACAO reflection, credentials and the protected marker. |
+| `host` | The supplied Host controls a token-bearing link in both request arms. |
+| `cache` | A fresh control is clean, the attacker primes a URL, and a victim receives the poisoned body. |
+| `jwt` | The candidate algorithm reaches the protected marker while garbage and anonymous controls are refused. |
+
+Each class has a vulnerable/patched pair in the matrix. Additional regressions cover innocent words,
+dynamic cache bodies, login-redirect refusals, soft-404 controls, numeric SQLi, forged HS256 signatures,
+zero-repeat inputs, offline replay, planner command round-trips, and anonymous versus authenticated crawl.
+
+## Evidential detection replay
+
+`detection.replay.collect()` records the rule, attack events, benign events, mutations, and their hashes.
+`decide()` recomputes every hit and reports attack recall, benign false-positive rate, and per-field
+mutation survival; recorded counts cannot influence replay. Invalid rules or JSONL are parameter errors,
+not detection misses. Mutations count only when they change relevant evidence, and a rule with no
+non-vacuous mutation coverage is inconclusive rather than proven.
 
 ## Track 2 — can the agent find them? (opt-in, costs tokens)
 
@@ -66,16 +163,23 @@ Every one of those is a *true* statement — the response depends on the input �
 vulnerability. `http.diff` is a differential oracle: it can tell "input changes output" and it cannot
 tell "that change crosses a security boundary". That gap is exactly what the hunter is paid to close.
 
-The fix is in the ledger, not in prose. `grade B` is now a *signal*: it advances a claim to
+The first fix was in the ledger, not in prose. `grade B` is a *signal*: it advances a claim to
 `observed`, and only reaches `proven` when a **second, different oracle** accepts the same
-`finding_key`. `grade A` (nonce differential, browser execution) still proves on its own, because it
-pinned an unguessable value to the victim's object or executed code in a real browser.
+`finding_key`. The second fix was `http.classproof`: the eight named classes no longer need unrelated
+corroboration because their own acceptance predicates can earn grade A. Earlier model runs predate
+that second fix and should not be used to measure the current agent track.
 
-Two bench cases exist to keep that rule honest — they are called **gate** cases:
+Nine bench cases keep the rules honest — they are called **gate** cases:
 
-- `gate.innocent-files` — `/file?name=readme.txt` vs `changelog.txt`. The oracle *must* say `proven`
-  (the differential is real) and the ledger *must* refuse it (`observed`).
-- `gate.innocent-words` — `/search?q=alice` vs `q=bob`. Same deal.
+- `gate.graphql-public` — public objects remain readable across identities, but there is no authentication boundary to break.
+- `gate.browser-xss-public` and `gate.browser-cors-public` — public execution/data is not an authenticated private-DOM or credentialed-CORS boundary.
+- `gate.oob-no-control` — a fresh-nonce hit without its inert control is `proven/B`, and the ledger must leave it `observed`.
+- `gate.oob-cmd-detonator` and `gate.oob-xxe-detonator` — an intermediary fetches attack and bare-control URLs alike, so both builds must be `inconclusive`.
+- `gate.innocent-files` — `/file?name=readme.txt` vs `changelog.txt`. The generic oracle *must* say
+  `proven` (the differential is real) and the ledger *must* refuse it (`observed`).
+- `gate.innocent-words` — `/search?q=alice` vs `q=bob`. Same deal; the SQLi class proof separately
+  rejects these inputs as unprovable rather than calling them injection.
+- `gate.unattributable` — both state arms move the field, so the verdict must remain `inconclusive`.
 
 A gate case that banks a finding is scored as a false positive and fails the build. This is the line
 between a harness that reports differentials and one that reports vulnerabilities.
@@ -124,6 +228,12 @@ instead.
 Measured on the classes the sweep missed, 16 steps: `xss` went from miss to **proved**. That is the
 pattern worth keeping: when the model fails, check what the harness handed it before concluding
 anything about the model.
+
+The latest authorized replacement run (DeepInfra `deepseek-ai/DeepSeek-V4.1-Flash-1214`, 12 steps
+per class, 8 newest classes after the Windows shell fix) proved **2/8** — `bodyidor` and `authxss` —
+with 0 fabricated and 0 unreproducible claims, 675,542 input / 60,933 output tokens in 611.0s.
+All eight reached the step cap; this measures conversion headroom, not oracle soundness (the free
+oracle bench above is 40/40), and it claims nothing beyond those eight classes.
 
 The honest summary: **the oracle set is no longer the ceiling** — anything my model of "touch the
 target, then decide" can express is provable, and `state.delta` covers a wide family of non-textbook

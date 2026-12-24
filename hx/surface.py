@@ -28,6 +28,10 @@ ID_SEGMENT = re.compile(
     r"|[0-9a-f]{16,}|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]{5,}|[^@\s]+@[^@\s]+\.[a-z]{2,})$",
     re.I,
 )
+ID_PARENT_HINTS = {
+    "profile", "profiles", "user", "users", "account", "accounts", "order", "orders",
+    "document", "documents", "item", "items", "object", "objects",
+}
 
 
 def template_path(path: str) -> str:
@@ -54,6 +58,7 @@ class Entry:
     notes: str = ""
     lease_until: float = 0.0
     lease_by: str = ""
+    identities: list[str] = field(default_factory=list)
 
 
 class Surface:
@@ -79,7 +84,7 @@ class Surface:
     # ---------- write ----------
 
     def add(self, url: str, method: str = "GET", source: str = "model", note: str = "",
-            fields: list[str] | None = None) -> Entry | None:
+            fields: list[str] | None = None, identity: str = "") -> Entry | None:
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname or ""
         if not host:
@@ -90,34 +95,45 @@ class Surface:
         key = f"{parts.scheme}://{host}:{port}{template}" + (f"?{','.join(params)}" if params else "")
         entries = self.all()
         now = utcnow()
-        template, key = self._collapse_siblings(entries, template, parts, params, key)
+        template, key = self._collapse_siblings(entries, template, parts, params, key, method)
         for e in entries:
             if e.key == key:
                 e.last_seen = now
                 if note:
                     e.notes = (e.notes + " " + note).strip()[:400]
+                if identity and identity not in e.identities:
+                    e.identities.append(identity)
                 self._rewrite(entries)
                 return e
         entry = Entry(
             key=key, scheme=parts.scheme or "http", host=host, port=port, method=method.upper(),
             template=template, params=params, source=source, first_seen=now, last_seen=now, notes=note[:400],
+            identities=[identity] if identity else [],
         )
         entries.append(entry)
         self._rewrite(entries)
         return entry
 
-    def _collapse_siblings(self, entries: list[Entry], template: str, parts, params, key: str):
-        """Two observed siblings under one parent mean the last segment is an identifier."""
+    def _collapse_siblings(self, entries: list[Entry], template: str, parts, params, key: str, method: str):
+        """Collapse name-shaped object IDs, not static API routes or write actions."""
         parent = template.rsplit("/", 1)[0]
         if template.endswith("{id}") or "/" not in template.strip("/"):
             return template, key
+        parent_name = parent.rstrip("/").rsplit("/", 1)[-1].lower()
+        if method.upper() != "GET" or parent_name not in ID_PARENT_HINTS:
+            return template, key
+        scheme = parts.scheme or "http"
+        host = parts.hostname or ""
+        port = parts.port or (443 if scheme == "https" else 80)
         for e in entries:
             other_parent = e.template.rsplit("/", 1)[0]
-            if other_parent == parent and e.template != template:
+            if (other_parent == parent and e.template != template and e.method.upper() == "GET"
+                    and (e.scheme, e.host, e.port) == (scheme, host, port)):
                 collapsed = parent + "/{id}"
                 needle = f"{e.scheme}://{e.host}:{e.port}"
                 for x in entries:  # rewrite the sibling we already stored
-                    if x.template.startswith(parent + "/") and "/" not in x.template[len(parent) + 1:]:
+                    if (x.method.upper() == "GET" and (x.scheme, x.host, x.port) == (scheme, host, port)
+                            and x.template.startswith(parent + "/") and "/" not in x.template[len(parent) + 1:]):
                         x.template = collapsed
                         x.key = f"{needle}{collapsed}" + (f"?{','.join(x.params)}" if x.params else "")
                 self._rewrite(entries)
@@ -158,15 +174,17 @@ class Surface:
 
     # ---------- discovery ----------
 
-    def crawl(self, base_url: str, scope, depth: int = 2, limit: int = 80, timeout: float = 30.0) -> dict:
+    def crawl(self, base_url: str, scope, depth: int = 2, limit: int = 80, timeout: float = 30.0,
+              identity: str = "") -> dict:
         # katana finds JS-rendered routes, the spider finds form actions: run both, merge.
+        headers = scope.identity_headers(identity) if identity else {}
         found: list[str] = []
         engines = []
         if shutil.which("katana"):
-            found = self._katana(base_url, depth, limit, timeout)
+            found = self._katana(base_url, depth, limit, timeout, headers)
             if found:
                 engines.append("katana")
-        spidered = self._spider(base_url, depth, limit, timeout)
+        spidered = self._spider(base_url, depth, limit, timeout, headers)
         if spidered:
             engines.append("spider")
         urls = list(dict.fromkeys(found + [u for u, _ in spidered]))[: limit * 2]
@@ -177,7 +195,7 @@ class Surface:
             if not decision.allow:
                 denied += 1
                 continue
-            if self.add(url, source=f"crawl:{engine}"):
+            if self.add(url, source=f"crawl:{engine}", identity=identity):
                 added += 1
         # Writes are the half of an app a link crawler cannot see. Record the form's method and the
         # fields a body would carry, or the model will test a read surface and call the app solid.
@@ -190,20 +208,24 @@ class Surface:
                 if not scope.resolve_url(action).allow:
                     denied += 1
                     continue
-                entry = self.add(action, method=form["method"], source=f"form:{form['method']}", fields=form["fields"])
+                entry = self.add(action, method=form["method"], source=f"form:{form['method']}",
+                                 fields=form["fields"], identity=identity)
                 if entry:
                     forms += 1
-        return {"engine": engine, "seen": len(urls), "new": added, "forms": forms, "out_of_scope": denied}
+        return {"engine": engine, "seen": len(urls), "new": added, "forms": forms,
+                "out_of_scope": denied, "identity": identity}
 
-    def _katana(self, base_url: str, depth: int, limit: int, timeout: float) -> list[str]:
+    def _katana(self, base_url: str, depth: int, limit: int, timeout: float, headers: dict) -> list[str]:
         cmd = ["katana", "-u", base_url, "-silent", "-d", str(depth), "-timeout", "5", "-c", "5"]
+        for name, value in headers.items():
+            cmd.extend(["-H", f"{name}: {value}"])
         try:
             out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except (subprocess.TimeoutExpired, OSError):
             return []
         return [line.strip() for line in out.stdout.splitlines() if line.strip().startswith("http")]
 
-    def _spider(self, base_url: str, depth: int, limit: int, timeout: float) -> list[tuple[str, str]]:
+    def _spider(self, base_url: str, depth: int, limit: int, timeout: float, headers: dict) -> list[tuple[str, str]]:
         origin = urllib.parse.urlsplit(base_url)
         seen: set[str] = set()
         queue = [(base_url, 0)]
@@ -215,7 +237,7 @@ class Surface:
             seen.add(url)
             out.append((url, ""))
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "hx-harness/0.1"})
+                req = urllib.request.Request(url, headers={"User-Agent": "hx-harness/0.1", **headers})
                 with urllib.request.urlopen(req, timeout=timeout / 4) as resp:
                     if "html" not in (resp.headers.get("content-type") or ""):
                         continue
@@ -246,12 +268,61 @@ READ_HINTS = ("/me", "/account", "/profile", "/settings", "/user", "/whoami")
 # Probe pairs that do not depend on the application. Anything app-specific (a word that exists in the
 # search index, a file that exists) stays a placeholder - inventing those is the model's job.
 CONCRETE = {
-    "redirect": {"value": "https://hx.invalid/a", "benign": "https://hx.invalid/b", "follow": False},
-    "cors": {"headers_test": {"Origin": "https://hx.invalid"}, "headers_control": {}},
-    "host": {"headers_test": {"Host": "hx.invalid"}, "headers_control": None},
-    "cache": {"headers_test": {"X-Forwarded-Host": "hx.invalid"}, "headers_control": {}},
-    "ssti": {"value": "%7B%7B7*7%7D%7D", "benign": "%7B%7B7*8%7D%7D"},
+    "redirect": {
+        "value": "https://hx.invalid/a", "benign": "/", "baseline": "https://hx.invalid/b", "follow": False,
+    },
+    "cors": {
+        "marker": "{$MARKER}",
+        "headers_test": {"Origin": "https://hx.invalid"},
+        "headers_control": {"Origin": "https://other.invalid"},
+    },
+    "host": {"marker": "{$MARKER}", "headers_test": {"Host": "hx.invalid"}, "headers_control": None},
+    "cache": {
+        "marker": "{$MARKER}",
+        "headers_test": {"X-Forwarded-Host": "hx.invalid"},
+        "headers_control": {},
+    },
+    "ssti": {
+        "value": "%7B%7B7*7%7D%7D", "benign": "%7B%7B7*8%7D%7D",
+        "expect": "49", "benign_expect": "56",
+    },
+    "sqli": {
+        "value": "{$TRUE_PREDICATE}", "benign": "{$FALSE_PREDICATE}",
+        "baseline": "{$ABSENT_ROW_PREDICATE}", "marker": "{$MARKER}",
+    },
+    "traversal": {
+        "value": "../{$SECRET_FILE}", "benign": "../{$MISSING_FILE}",
+        "baseline": "{$PUBLIC_FILE}", "marker": "{$MARKER}",
+    },
+    "jwt": {
+        "marker": "{$MARKER}", "expect_alg": "none",
+        "headers_test": {"Authorization": "Bearer {$JWT}"},
+        "headers_control": {"Authorization": "Bearer {$INVALID_JWT}"},
+    },
 }
+CLASS_PROOFS = {"redirect", "cors", "host", "cache", "ssti", "sqli", "traversal", "jwt"}
+FIELD_HINTS = {
+    "ssrf": URL_HINTS,
+    "redirect": REDIRECT_HINTS,
+    "cors": ("origin", "referer"),
+    "ssti": ("tpl", "template"),
+    "traversal": ("filename", "file", "path", "download", "name"),
+    "sqli": ("query", "search", "filter", "sql", "q"),
+    "host": ("host",),
+    "cache": ("cache",),
+    "jwt": ("token", "jwt", "authorization"),
+}
+
+
+def _hint_field(fields: list[str], kind: str | None) -> str:
+    hints = FIELD_HINTS.get(kind or "", ())
+    for field in fields:
+        if field.lower() in hints:
+            return field
+    for field in fields:
+        if any(hint in field.lower() for hint in hints):
+            return field
+    return fields[0]
 
 
 def _url(e: "Entry") -> str:
@@ -267,10 +338,28 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
     static = 0
     for e in entries:
         url, method, fields = _url(e), e.method.upper(), list(e.params)
-        first_id = identities[0] if identities else None
-        second_id = identities[1] if len(identities) > 1 else None
+        first_id = e.identities[0] if e.identities else (identities[0] if identities else None)
+        second_id = e.identities[1] if len(e.identities) > 1 else (identities[1] if len(identities) > 1 else None)
 
         if method != "GET":  # write side: logic, mass assignment, stored injection
+            if "graphql" in e.template.lower():
+                out.append({
+                    "oracle": "idor.differential",
+                    "why": "GraphQL object read: swap body object ids across identities; use an exact nonce_path",
+                    "params": {
+                        "base": url[: len(url) - len(e.template)],
+                        "path_other": e.template,
+                        "path_own": e.template,
+                        "path_missing": e.template,
+                        "method": method,
+                        "body_other": "{$OTHER_BODY}",
+                        "body_own": "{$OWN_BODY}",
+                        "body_missing": "{$MISSING_BODY}",
+                        "nonce_path": "{$NONCE_PATH}",
+                        "identity_a": first_id or "{$IDENTITY}",
+                        "identity_b": second_id or "{$IDENTITY_B}",
+                    },
+                })
             if fields and reads:
                 out.append({
                     "oracle": "state.delta",
@@ -290,7 +379,7 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
                     "why": "if the write is rendered back, execution is provable; reflection is not",
                     "params": {"base": f"{e.scheme}://{e.host}{(':' + str(e.port)) if e.port else ''}",
                                "path": e.template, "method": method, "param": fields[0],
-                               "view_path": reads[0].split(e.host, 1)[-1] if reads else "{$VIEW_PATH}",
+                               "view_path": urllib.parse.urlsplit(reads[0]).path if reads else "{$VIEW_PATH}",
                                "identity_a": first_id or "{$IDENTITY}"},
                 })
             continue
@@ -299,16 +388,17 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
             out.append({
                 "oracle": "idor.differential",
                 "why": "parameterised object: swap the id between two real identities",
-                "params": {"base": url.split(e.template)[0], "path_other": e.template,
+                "params": {"base": url[: len(url) - len(e.template)], "path_other": e.template,
                            "path_own": e.template, "identity_a": first_id, "identity_b": second_id or "{$IDENTITY_B}"},
             })
         if fields:
             low = " ".join(fields).lower()
             if any(h in low for h in URL_HINTS):
+                url_field = _hint_field(fields, "ssrf")
                 out.append({
                     "oracle": "ssrf.oob",
                     "why": "a parameter that takes a URL: point it at the canary and require the control to stay silent",
-                    "params": {"url_template": f"{url}?{fields[0]}={{canary}}/{{nonce}}", "wait": 3,
+                    "params": {"url_template": f"{url}?{url_field}={{canary}}/{{nonce}}", "wait": 3,
                                "identity_a": first_id or "{$IDENTITY}"},
                 })
             kind = None
@@ -318,33 +408,50 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
                 kind = "cors"
             elif "tpl" in low or "template" in low:
                 kind = "ssti"
+            elif any(h in low for h in ("filename", "file", "path", "download")) or any(
+                h in e.template.lower() for h in ("/file", "/download", "/path")
+            ):
+                kind = "traversal"
+            elif any(h in low for h in ("query", "search", "filter", "sql")) or "q" in fields:
+                kind = "sqli"
             for hint, concrete in CONCRETE.items():
                 if hint in low:
                     kind = kind or hint
             concrete = CONCRETE.get(kind, {})
-            params = {"url_template": f"{url}?{fields[0]}={{value}}", "identity_a": first_id or "{$IDENTITY}"}
-            if "value" in concrete:
-                params.update(value=concrete["value"], benign=concrete["benign"])
-            else:
+            classproof = kind in CLASS_PROOFS
+            header_only = kind in ("cors", "host", "cache")
+            field = _hint_field(fields, kind)
+            params = {
+                "url_template": url if header_only else f"{url}?{field}={{value}}",
+                "identity_a": first_id or "{$IDENTITY}",
+            }
+            params.update(concrete)
+            if not classproof:
                 params.update(value="{$PAYLOAD}", benign="{$BENIGN}")
-            if concrete.get("follow") is False:
-                params["follow"] = False
-            hint = kind
-            if kind in ("cors", "host", "cache"):
-                params = {"url_template": url, "identity_a": first_id or "{$IDENTITY}"}
-                params.update(CONCRETE[kind])
-                if params.get("headers_control") is None:
-                    params["headers_control"] = {"Host": f"{e.host}{':' + str(e.port) if e.port else ''}"}
+            if header_only and params.get("headers_control") is None:
+                params["headers_control"] = {"Host": f"{e.host}{':' + str(e.port) if e.port else ''}"}
+            if classproof:
+                params["class"] = kind
             out.append({
-                "oracle": "http.diff",
-                "why": ("redirect-shaped parameter: compare Location, do not follow it" if hint
+                "oracle": "http.classproof" if classproof else "http.diff",
+                "why": (f"{kind} proof with class-specific acceptance controls" if classproof
                         else "paired inputs: the pair must isolate the class, not just any two values"),
                 "params": params,
             })
         else:
-            static += 1
-        # A static GET with no parameters earns no proposal: probing it can only vary a header, and
-        # that is a hypothesis the model should form, not one the planner should spray.
+            if any(part in ("admin", "auth", "login") for part in e.template.split("/")):
+                params = {"url_template": url, "identity_a": first_id or "{$IDENTITY}"}
+                params.update(CONCRETE["jwt"])
+                params["class"] = "jwt"
+                out.append({
+                    "oracle": "http.classproof",
+                    "why": "jwt proof with a protected marker and a garbage-token control",
+                    "params": params,
+                })
+            else:
+                static += 1
+        # Most static GETs earn no proposal: varying a header is a hypothesis the model should form,
+        # not one the planner should spray. Exact admin/auth/login segments get a JWT proof.
     if static:
         out.append({
             "oracle": "",
@@ -367,7 +474,7 @@ def plan_commands(proposals: list[dict]) -> list[str]:
             continue
         parts = [f"hx oracle run {p['oracle']}", f'--subject "{p["why"][:70]}"']
         for k, v in p["params"].items():
-            val = json.dumps(v) if isinstance(v, dict) else str(v)
+            val = v if isinstance(v, str) else json.dumps(v)
             parts.append(f"--param {shlex.quote(k + '=' + val)}")
         out.append(" ".join(parts))
     return out

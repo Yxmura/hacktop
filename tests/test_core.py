@@ -1,4 +1,6 @@
 import http.server
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -9,6 +11,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -23,16 +26,28 @@ from hx.scope import Scope, ScopeError, default_scope_doc  # noqa: E402
 from hx.surface import Surface  # noqa: E402
 from lab.app import LabServer  # noqa: E402
 
-HAS_BROWSER = bool(shutil.which("chromium") or shutil.which("google-chrome"))
+HAS_BROWSER = bool(oracles.browser_executable())
 
 
-def make_scope(root: str, port: int, deny_loopback: bool = False) -> Scope:
+def make_scope(root: str, port: int, deny_loopback: bool = False, second_origin: bool = False) -> Scope:
     doc = default_scope_doc("127.0.0.1", port)
+    if second_origin:
+        doc["targets"].append({"host": "localhost", "port": port, "paths": ["/*"], "methods": ["*"]})
     if deny_loopback:
         doc["deny"].append("127.0.0.1/32")
     scope = Scope(doc, os.path.join(root, "scope.json"))
     scope.save(os.path.join(root, "scope.json"))
     return scope
+
+
+def proof_response(status, body, sha, headers=None, request_headers=None):
+    return {
+        "status": status,
+        "body": body,
+        "body_sha": sha,
+        "headers": headers or {},
+        "request_headers": request_headers or {},
+    }
 
 
 class ScopeTest(unittest.TestCase):
@@ -207,9 +222,10 @@ class MitmProxyTest(unittest.TestCase):
                 opener = urllib.request.build_opener(
                     urllib.request.ProxyHandler({"http": proxy.env()["HTTP_PROXY"]})
                 )
-                self.assertEqual(opener.open(f"{self.lab.base}/health", timeout=15).status, 200)
-                with self.assertRaises(urllib.error.HTTPError) as caught:
-                    opener.open("http://example.com/", timeout=15)
+                with mock.patch("urllib.request.proxy_bypass", return_value=False):
+                    self.assertEqual(opener.open(f"{self.lab.base}/health", timeout=15).status, 200)
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        opener.open("http://example.com/", timeout=15)
                 self.assertEqual(caught.exception.code, 403)
                 self.assertTrue(any(d["allow"] for d in proxy.decisions()))
                 self.assertTrue(any((not d["allow"]) and "example.com" in d["target"] for d in proxy.decisions()))
@@ -261,9 +277,9 @@ class MitmProxyTest(unittest.TestCase):
                 ca = os.path.join(tmp, "mitm-conf", "mitmproxy-ca-cert.pem")
                 try:
                     out = subprocess.run(
-                        ["curl", "-s", "--max-time", "15", "-x", proxy.env()["HTTP_PROXY"],
+                        ["curl", "-s", "--ssl-no-revoke", "--max-time", "15", "-x", proxy.env()["HTTP_PROXY"],
                          "--cacert", ca, f"https://127.0.0.1:{port}/"],
-                        capture_output=True, text=True,
+                        capture_output=True, text=True, env={**os.environ, **proxy.env()},
                     )
                     self.assertIn(token, out.stdout)
                 finally:
@@ -334,9 +350,38 @@ class OracleIntegrationTest(unittest.TestCase):
         cls.patched.stop()
         cls.canary.stop()
 
-    def ctx(self, tmp, port):
-        scope = make_scope(tmp, port)
+    def ctx(self, tmp, port, second_origin=False):
+        scope = make_scope(tmp, port, second_origin=second_origin)
         return oracles.Ctx(scope, Evidence(tmp), canary=self.canary, timeout=5)
+
+    def _body_params(self, base, path, graphql=False, inline=False):
+        params = {
+            "base": base,
+            "path_other": path,
+            "path_own": path,
+            "path_missing": path,
+            "headers_a": {"Cookie": "sid=alice"},
+            "headers_b": {"Cookie": "sid=bob"},
+        }
+        if not graphql:
+            params.update(body_other={"id": "bob"}, body_own={"id": "alice"}, body_missing={"id": "nobody"})
+            return params
+        if inline:
+            other = {"query": '{ profile(id: "bob") { id nonce } }'}
+            own = {"query": '{ profile(id: "alice") { id nonce } }'}
+            missing = {"query": '{ profile(id: "nobody") { id nonce } }'}
+        else:
+            query = "query ($id: ID!) { profile(id: $id) { id nonce } }"
+            other = {"query": query, "variables": {"id": "bob"}}
+            own = {"query": query, "variables": {"id": "alice"}}
+            missing = {"query": query, "variables": {"id": "nobody"}}
+        params.update(body_other=other, body_own=own, body_missing=missing, nonce_path="data.profile.nonce")
+        return params
+
+    def _case_params(self, name, base):
+        from hx import bench
+
+        return next(case for case in bench.CASES if case.name == name).resolved(base)
 
     def test_idor_proven_on_vulnerable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -385,6 +430,125 @@ class OracleIntegrationTest(unittest.TestCase):
         finally:
             open_app.stop()
 
+    def test_body_idor_proven_refuted_and_replay(self):
+        for server, expected in ((self.vuln, "proven"), (self.patched, "refuted")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, server.port)
+                ev, verdict = oracles.get("idor.differential").run(
+                    ctx, self._body_params(server.base, "/api/profile"), stability=1
+                )
+                self.assertEqual(verdict.status, expected, verdict.reason)
+                self.assertEqual(verdict.grade, "A")
+                self.assertEqual(
+                    ev["exchanges"]["a_other"]["request_headers"].get("Content-Type"), "application/json"
+                )
+                self.assertTrue(verdict.finding_key.endswith("|/api/profile#profile"))
+                if expected == "proven":
+                    replayed = oracles.get("idor.differential").decide(json.loads(json.dumps(ev)))
+                    self.assertEqual((replayed.status, replayed.grade), (verdict.status, verdict.grade))
+
+    def test_graphql_idor_proven_refuted_inline_and_canonical_key(self):
+        for server, expected in ((self.vuln, "proven"), (self.patched, "refuted")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, server.port)
+                ev, verdict = oracles.get("idor.differential").run(
+                    ctx, self._body_params(server.base, "/graphql", graphql=True), stability=1
+                )
+                self.assertEqual(verdict.status, expected, verdict.reason)
+                self.assertEqual(verdict.grade, "A")
+                self.assertTrue(verdict.finding_key.endswith("|/graphql#data.profile"))
+                if expected == "proven":
+                    replayed = oracles.get("idor.differential").decide(json.loads(json.dumps(ev)))
+                    self.assertEqual((replayed.status, replayed.grade), (verdict.status, verdict.grade))
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            _, verdict = oracles.get("idor.differential").run(
+                ctx, self._body_params(self.vuln.base, "/graphql", graphql=True, inline=True), stability=1
+            )
+            self.assertEqual(verdict.status, "proven", verdict.reason)
+            via_field = self._body_params(self.vuln.base, "/graphql", graphql=True)
+            via_field["nonce_field"] = via_field.pop("nonce_path")
+            _, field_verdict = oracles.get("idor.differential").run(ctx, via_field, stability=1)
+            self.assertEqual(field_verdict.status, "proven", field_verdict.reason)
+            self.assertEqual(verdict.finding_key, field_verdict.finding_key)
+            other = self._body_params(self.vuln.base, "/graphql", graphql=True)
+            other["nonce_path"] = "data.viewer.profile.nonce"
+            other_key = oracles.get("idor.differential").finding_key(other)
+            self.assertNotEqual(verdict.finding_key, other_key)
+            self.assertTrue(other_key.endswith("|/graphql#data.viewer.profile"))
+            labelled = self._body_params(self.vuln.base, "/graphql", graphql=True)
+            labelled["operation"] = "GetProfile"
+            self.assertEqual(verdict.finding_key, oracles.get("idor.differential").finding_key(labelled))
+
+    def test_graphql_public_object_is_unprovable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            _, verdict = oracles.get("idor.differential").run(
+                ctx, self._body_params(self.vuln.base, "/graphql/public", graphql=True), stability=1
+            )
+            self.assertEqual(verdict.status, "unprovable", verdict.reason)
+            self.assertIn("no authentication boundary", verdict.reason)
+
+    def test_graphql_alias_and_owner_controls_cannot_be_guessed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            ev, verdict = oracles.get("idor.differential").run(
+                ctx, self._body_params(self.vuln.base, "/graphql", graphql=True), stability=1
+            )
+            self.assertEqual(verdict.status, "proven", verdict.reason)
+            expectations = {
+                "a_missing": ("refuted", "missing-object"),
+                "a_other": ("unprovable", "ambiguous nonce"),
+            }
+            for arm, (status, reason) in expectations.items():
+                with self.subTest(arm=arm):
+                    aliased = json.loads(json.dumps(ev))
+                    if arm == "a_missing":
+                        body = {"data": {"profile": None, "alias": {"nonce": "leaked"}}}
+                    else:
+                        body = json.loads(aliased["exchanges"][arm]["body"])
+                        body["data"]["alias"] = {"nonce": "other"}
+                    aliased["exchanges"][arm]["body"] = json.dumps(body)
+                    alias_verdict = oracles.get("idor.differential").decide(aliased)
+                    self.assertEqual(alias_verdict.status, status, alias_verdict.reason)
+                    self.assertIn(reason, alias_verdict.reason)
+            wrong_owner = json.loads(json.dumps(ev))
+            wrong_owner["exchanges"]["b_other"]["body"] = wrong_owner["exchanges"]["a_own"]["body"]
+            owner_verdict = oracles.get("idor.differential").decide(wrong_owner)
+            self.assertEqual(owner_verdict.status, "refuted", owner_verdict.reason)
+            self.assertIn("owner control", owner_verdict.reason)
+
+    def test_body_mode_requires_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            with self.subTest(missing="bodies"):
+                with self.assertRaises(ValueError) as caught:
+                    oracles.get("idor.differential").run(
+                        ctx,
+                        {"base": self.vuln.base, "path_other": "/api/profile", "body_other": {"id": "bob"}},
+                        stability=1,
+                    )
+                self.assertIn("body_own", str(caught.exception))
+                self.assertIn("body_missing", str(caught.exception))
+            with self.subTest(missing="owner"):
+                params = self._body_params(self.vuln.base, "/api/profile")
+                del params["headers_b"]
+                with self.assertRaisesRegex(ValueError, "identity_b or headers_b"):
+                    oracles.get("idor.differential").run(ctx, params, stability=1)
+
+    def test_body_mode_oversized_response_is_unprovable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            ev, verdict = oracles.get("idor.differential").run(
+                ctx, self._body_params(self.vuln.base, "/graphql", graphql=True), stability=1
+            )
+            self.assertEqual(verdict.status, "proven", verdict.reason)
+            ev["exchanges"]["a_other"]["body_artifact"] = "art_large"
+            truncated = oracles.get("idor.differential").decide(ev)
+            self.assertEqual(truncated.status, "unprovable", truncated.reason)
+            self.assertEqual(truncated.grade, "C")
+            self.assertIn("inline evidence limit", truncated.reason)
+
     def test_ssrf_proven_on_vulnerable(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = self.ctx(tmp, self.vuln.port)
@@ -412,6 +576,259 @@ class OracleIntegrationTest(unittest.TestCase):
             )
             self.assertEqual(v.status, "refuted", v.reason)
 
+    def test_oob_cmd_proven_refuted_and_replay(self):
+        for server, expected in ((self.vuln, "proven"), (self.patched, "refuted")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, server.port)
+                ev, verdict = oracles.get("oob.inject").run(
+                    ctx,
+                    {"kind": "cmd", "url_template": server.base + "/ping?host={payload}", "wait": 0.2},
+                    stability=1,
+                )
+                self.assertEqual(verdict.status, expected, verdict.reason)
+                self.assertEqual(verdict.grade, "A")
+                self.assertIsNotNone(ev["control"])
+                self.assertEqual(ev["control_hits"], [])
+                self.assertIn(ev["canary"], ev["control_payload"])
+                self.assertIn(ev["control_nonce"], ev["control_payload"])
+                self.assertNotIn("$(", ev["control_payload"])
+                self.assertTrue(verdict.finding_key.endswith("/ping#cmd"))
+                replayed = oracles.get("oob.inject").decide(json.loads(json.dumps(ev)))
+                self.assertEqual((replayed.status, replayed.grade), (verdict.status, verdict.grade))
+                if expected == "proven":
+                    self.assertEqual(ev["hits"][0]["headers"].get("user-agent"), "hxlab-cmd/1.0")
+
+    def test_oob_xxe_proven_refuted_and_replay(self):
+        for server, expected in ((self.vuln, "proven"), (self.patched, "refuted")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, server.port)
+                ev, verdict = oracles.get("oob.inject").run(
+                    ctx, {"kind": "xxe", "url_template": server.base + "/parse", "wait": 0.2}, stability=1
+                )
+                self.assertEqual(verdict.status, expected, verdict.reason)
+                self.assertEqual(verdict.grade, "A")
+                self.assertEqual(ev["main"]["request_headers"].get("Content-Type"), "application/xml")
+                self.assertIn(ev["canary"], ev["control_payload"])
+                self.assertIn(ev["control_nonce"], ev["control_payload"])
+                self.assertNotIn("<!ENTITY", ev["control_payload"])
+                self.assertTrue(verdict.finding_key.endswith("/parse#xxe"))
+                replayed = oracles.get("oob.inject").decide(json.loads(json.dumps(ev)))
+                self.assertEqual((replayed.status, replayed.grade), (verdict.status, verdict.grade))
+                if expected == "proven":
+                    self.assertEqual(ev["hits"][0]["headers"].get("user-agent"), "hxlab-xxe/1.0")
+
+    def test_oob_backticks_and_missing_control_are_grade_b(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            _, verdict = oracles.get("oob.inject").run(
+                ctx,
+                {
+                    "kind": "cmd",
+                    "url_template": self.vuln.base + "/ping?host={payload}",
+                    "payload_template": "`curl -s {canary}/{nonce}`",
+                    "control": False,
+                    "wait": 0.2,
+                },
+                stability=1,
+            )
+            self.assertEqual((verdict.status, verdict.grade), ("proven", "B"), verdict.reason)
+
+    def test_oob_reflection_decoys_are_refuted(self):
+        for kind, path in (("cmd", "/reflect?host={payload}"), ("xxe", "/reflect")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, self.vuln.port)
+                ev, verdict = oracles.get("oob.inject").run(
+                    ctx, {"kind": kind, "url_template": self.vuln.base + path, "wait": 0.1}, stability=1
+                )
+                self.assertEqual(verdict.status, "refuted", verdict.reason)
+                self.assertIn(ev["nonce"], ev["main"]["body"])
+                self.assertEqual(ev["hits"], [])
+
+    def test_oob_url_detonator_fires_the_non_vacuous_control(self):
+        for kind, path in (("cmd", "/detonate?host={payload}"), ("xxe", "/detonate")):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, self.vuln.port)
+                ev, verdict = oracles.get("oob.inject").run(
+                    ctx, {"kind": kind, "url_template": self.vuln.base + path, "wait": 0.1}, stability=1
+                )
+                self.assertEqual(verdict.status, "inconclusive", verdict.reason)
+                self.assertIn("inert control", verdict.reason)
+                self.assertTrue(ev["hits"])
+                self.assertTrue(ev["control_hits"])
+
+    def test_oob_control_only_hit_is_never_silent_or_unreachable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            ev, verdict = oracles.get("oob.inject").run(
+                ctx,
+                {"kind": "cmd", "url_template": self.vuln.base + "/fetch?url={payload}", "wait": 0.1},
+                stability=1,
+            )
+            self.assertEqual(ev["hits"], [])
+            self.assertTrue(ev["control_hits"])
+            self.assertEqual(verdict.status, "inconclusive", verdict.reason)
+            self.assertIn("inert control", verdict.reason)
+            ev["main"]["url"] = "http://192.0.2.1/fetch"
+            replayed = oracles.get("oob.inject").decide(ev)
+            self.assertEqual(replayed.status, "inconclusive", replayed.reason)
+            self.assertNotIn("unreachable", replayed.reason)
+
+    def test_oob_real_truncated_response_is_inconclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            ev, verdict = oracles.get("oob.inject").run(
+                ctx,
+                {"kind": "cmd", "url_template": self.vuln.base + "/ping?host={payload}&large=1", "wait": 0.1},
+                stability=1,
+            )
+            self.assertTrue(ev["hits"])
+            self.assertEqual(ev["control_hits"], [])
+            self.assertTrue(ev["main"].get("body_artifact"))
+            self.assertNotIn(ev["nonce"], ev["main"]["body"])
+            self.assertEqual(verdict.status, "inconclusive", verdict.reason)
+            self.assertIn("truncated", verdict.reason)
+
+    def test_oob_attribution_guards_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            ev, verdict = oracles.get("oob.inject").run(
+                ctx,
+                {"kind": "cmd", "url_template": self.vuln.base + "/ping?host={payload}", "wait": 0.2},
+                stability=1,
+            )
+            self.assertEqual(verdict.status, "proven", verdict.reason)
+            mutations = []
+            firing_control = json.loads(json.dumps(ev))
+            firing_control["control_hits"] = firing_control["hits"]
+            mutations.append((firing_control, "inert control"))
+            harness_hit = json.loads(json.dumps(ev))
+            harness_hit["hits"][0]["headers"]["user-agent"] = ctx.UA
+            mutations.append((harness_hit, "own user-agent"))
+            reflected = json.loads(json.dumps(ev))
+            reflected["main"]["body"] = ev["nonce"]
+            mutations.append((reflected, "reflected"))
+            header_reflected = json.loads(json.dumps(ev))
+            header_reflected["main"]["headers"]["x-echo"] = ev["nonce"]
+            mutations.append((header_reflected, "reflected"))
+            failed_control = json.loads(json.dumps(ev))
+            failed_control["control"]["status"] = 0
+            mutations.append((failed_control, "control request failed"))
+            truncated = json.loads(json.dumps(ev))
+            truncated["main"]["body_artifact"] = "art_large"
+            mutations.append((truncated, "truncated"))
+            for changed, reason in mutations:
+                with self.subTest(reason=reason):
+                    decided = oracles.get("oob.inject").decide(changed)
+                    self.assertEqual(decided.status, "inconclusive", decided.reason)
+                    self.assertIn(reason, decided.reason)
+
+    def test_oob_http_error_control_is_usable_but_offhost_silence_is_not_refutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            ev, verdict = oracles.get("oob.inject").run(
+                ctx,
+                {"kind": "cmd", "url_template": self.vuln.base + "/ping?host={payload}", "wait": 0.1},
+                stability=1,
+            )
+            self.assertEqual(verdict.status, "proven", verdict.reason)
+            http_error = json.loads(json.dumps(ev))
+            http_error["control"]["status"] = 503
+            decided = oracles.get("oob.inject").decide(http_error)
+            self.assertEqual((decided.status, decided.grade), ("proven", "A"), decided.reason)
+            offhost = json.loads(json.dumps(ev))
+            offhost["hits"] = []
+            offhost["main"]["url"] = "http://192.0.2.1/ping"
+            decided = oracles.get("oob.inject").decide(offhost)
+            self.assertEqual(decided.status, "unprovable", decided.reason)
+            self.assertIn("loopback canary", decided.reason)
+
+    def test_oob_payload_validation_is_not_a_refutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            invalid = (
+                {"kind": "cmd", "url_template": self.vuln.base + "/ping?host={payload}", "payload_template": "hx-{nonce}"},
+                {"kind": "cmd", "url_template": self.vuln.base + "/ping?host={payload}", "payload_template": "$(curl {canary})"},
+                {"kind": "xxe", "url_template": self.vuln.base + "/parse", "payload_template": "<root>{nonce}</root>"},
+                {"kind": "xxe", "url_template": self.vuln.base + "/parse", "payload_template": "<root>&hx;</root>"},
+                {"kind": "cmd", "url_template": self.vuln.base + "/ping?host=fixed"},
+                {"kind": "other", "url_template": self.vuln.base + "/ping?host={payload}"},
+            )
+            for params in invalid:
+                with self.subTest(params=params), self.assertRaises(ValueError):
+                    oracles.get("oob.inject").run(ctx, params, stability=1)
+            without_canary = oracles.Ctx(make_scope(tmp, self.vuln.port), Evidence(tmp))
+            with self.assertRaisesRegex(ValueError, "canary listener"):
+                oracles.get("oob.inject").run(
+                    without_canary,
+                    {"kind": "cmd", "url_template": self.vuln.base + "/ping?host={payload}"},
+                    stability=1,
+                )
+
+    def test_oob_wait_window_counts_only_post_response_hits_inside_it(self):
+        for delay, expected in ((0.05, "proven"), (0.3, "refuted")):
+            with self.subTest(delay=delay), tempfile.TemporaryDirectory() as tmp:
+                canary = mock.Mock()
+                canary.hits = []
+                canary.url.return_value = "http://127.0.0.1:9999"
+                clock = mock.Mock()
+                clock.now = 0.0
+                clock.nonce = ""
+                clock.time.side_effect = lambda: clock.now
+
+                def sleep(seconds):
+                    clock.now += seconds
+                    if clock.now + 1e-9 >= delay and not canary.hits:
+                        canary.hits.append({
+                            "ts": clock.now, "path": "/" + clock.nonce, "method": "GET",
+                            "headers": {"user-agent": "target/1.0"}, "client": "127.0.0.1",
+                        })
+
+                clock.sleep.side_effect = sleep
+                ctx = mock.Mock()
+                ctx.UA = "hx-harness/0.1"
+                ctx.canary = canary
+                ctx.evidence = Evidence(tmp)
+                ctx.resolve_identity.return_value = {}
+                ctx.canary_hits.side_effect = lambda since=None: [
+                    hit for hit in canary.hits if since is None or hit["ts"] >= since
+                ]
+
+                def fetch(url, method, headers=None, body=None, follow=True):
+                    if not clock.nonce:
+                        value = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["host"][0]
+                        clock.nonce = value.split("127.0.0.1:9999/", 1)[1][:16]
+                    return {
+                        **proof_response(200, "", "sha", request_headers=headers or {}),
+                        "url": url, "method": method,
+                    }
+
+                ctx.fetch.side_effect = fetch
+                with mock.patch("hx.oracles.time.time", side_effect=clock.time), \
+                        mock.patch("hx.oracles.time.sleep", side_effect=clock.sleep):
+                    _, verdict = oracles.get("oob.inject").run(
+                        ctx,
+                        {"kind": "cmd", "url_template": "http://127.0.0.1:8080/ping?host={payload}", "wait": 0.2},
+                        stability=1,
+                    )
+                self.assertEqual(verdict.status, expected, verdict.reason)
+
+    def test_oob_cli_starts_its_canary(self):
+        from hx.cli import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            make_scope(tmp, self.vuln.port)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                status = main([
+                    "--root", tmp, "oracle", "run", "oob.inject",
+                    "--param", "kind=cmd",
+                    "--param", f"url_template={self.vuln.base}/ping?host={{payload}}",
+                    "--param", "wait=0.1", "--stability", "1",
+                ])
+            self.assertEqual(status, 0, output.getvalue())
+            result = json.loads(output.getvalue())
+            self.assertEqual((result["status"], result["grade"]), ("proven", "A"))
+
     @unittest.skipUnless(HAS_BROWSER, "no chromium: xss can only reach grade B")
     def test_xss_proven_with_browser(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -429,6 +846,201 @@ class OracleIntegrationTest(unittest.TestCase):
                 ctx, {"base": self.patched.base, "path": "/comment", "view_path": "/"}
             )
             self.assertEqual(v.status, "refuted", v.reason)
+
+    @unittest.skipUnless(HAS_BROWSER, "no Chromium/Chrome/Edge binary")
+    def test_authenticated_xss_private_public_and_replay(self):
+        for server, expected in ((self.vuln, "proven"), (self.patched, "refuted")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, server.port)
+                ev, verdict = oracles.get("xss.execute").run(
+                    ctx, self._case_params("authxss", server.base), stability=1
+                )
+                self.assertEqual(verdict.status, expected, verdict.reason)
+                self.assertEqual(verdict.grade, "A")
+                replayed = oracles.get("xss.execute").decide(json.loads(json.dumps(ev)))
+                self.assertEqual((replayed.status, replayed.grade), (verdict.status, verdict.grade))
+                if expected == "proven":
+                    self.assertIn("alice-sealed-nonce", ev["dom"])
+                    self.assertNotIn("alice-sealed-nonce", ev["anonymous_dom"] or "")
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            _, verdict = oracles.get("xss.execute").run(
+                ctx, self._case_params("gate.browser-xss-public", self.vuln.base), stability=1
+            )
+            self.assertEqual(verdict.status, "unprovable", verdict.reason)
+
+    @unittest.skipUnless(HAS_BROWSER, "no Chromium/Chrome/Edge binary")
+    def test_browser_cors_private_public_identity_guards_and_replay(self):
+        for server, expected in ((self.vuln, "proven"), (self.patched, "refuted")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, server.port, second_origin=True)
+                ev, verdict = oracles.get("browser.identity").run(
+                    ctx, self._case_params("corsbrowser", server.base), stability=1
+                )
+                self.assertEqual(verdict.status, expected, verdict.reason)
+                self.assertEqual(verdict.grade, "A")
+                replayed = oracles.get("browser.identity").decide(json.loads(json.dumps(ev)))
+                self.assertEqual((replayed.status, replayed.grade), (verdict.status, verdict.grade))
+                if expected == "proven":
+                    self.assertTrue(oracles._browser_identity(
+                        ev["dom"], "alice-sealed-nonce", ev["attack_http"]["body"]
+                    ))
+                    self.assertTrue(oracles._browser_result_text(
+                        ev["dom"], "alice-sealed-nonce", ev["attack_http"]["body"]
+                    ))
+                    network = [e for e in ctx.evidence.events() if e["type"] == "browser.network"]
+                    self.assertTrue(network)
+                    self.assertTrue(any(
+                        "api/private" in decision["target"]
+                        for event in network for decision in event["decisions"]
+                    ))
+                    anonymous = json.loads(json.dumps(ev))
+                    anonymous["anonymous_dom"] = anonymous["dom"]
+                    self.assertEqual(oracles.get("browser.identity").decide(anonymous).status, "unprovable")
+                    no_identity = json.loads(json.dumps(ev))
+                    no_identity["dom"] = no_identity["dom"].replace(
+                        'data-hx-identity="alice-sealed-nonce"', 'data-hx-identity="other"'
+                    )
+                    self.assertEqual(oracles.get("browser.identity").decide(no_identity).status, "inconclusive")
+                    no_result = json.loads(json.dumps(ev))
+                    no_result["dom"] = no_result["dom"].replace('<pre id="result">', '<pre id="other">')
+                    self.assertEqual(oracles.get("browser.identity").decide(no_result).status, "unprovable")
+                    truncated = json.loads(json.dumps(ev))
+                    truncated["attack_http"]["body_artifact"] = "art_large"
+                    self.assertEqual(oracles.get("browser.identity").decide(truncated).status, "inconclusive")
+                    missing_origin = json.loads(json.dumps(ev))
+                    for decision in missing_origin["browser_decisions"]:
+                        if "api/private" in decision["target"]:
+                            decision["origin"] = ""
+                    self.assertEqual(oracles.get("browser.identity").decide(missing_origin).status, "inconclusive")
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port, second_origin=True)
+            _, verdict = oracles.get("browser.identity").run(
+                ctx, self._case_params("gate.browser-cors-public", self.vuln.base), stability=1
+            )
+            self.assertEqual(verdict.status, "unprovable", verdict.reason)
+
+    @unittest.skipUnless(HAS_BROWSER, "no Chromium/Chrome/Edge binary")
+    def test_browser_csrf_state_controls_no_effect_and_replay(self):
+        for patched, expected in ((False, "proven"), (True, "refuted")):
+            server = LabServer(patched=patched).start()
+            try:
+                with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                    ctx = self.ctx(tmp, server.port, second_origin=True)
+                    ev, verdict = oracles.get("browser.identity").run(
+                        ctx, self._case_params("csrf", server.base), stability=1
+                    )
+                    self.assertEqual(verdict.status, expected, verdict.reason)
+                    self.assertEqual(verdict.grade, "A")
+                    replayed = oracles.get("browser.identity").decide(json.loads(json.dumps(ev)))
+                    self.assertEqual((replayed.status, replayed.grade), (verdict.status, verdict.grade))
+                    if expected == "proven":
+                        after = json.loads(ev["after"]["body"])
+                        self.assertEqual(after["email"], ev["value"])
+                        self.assertIn(ev["nonce"], after["email"])
+                        anonymous = json.loads(json.dumps(ev))
+                        control_body = json.loads(anonymous["after_control"]["body"])
+                        control_body["email"] = "anonymous@lab.invalid"
+                        anonymous["after_control"]["body"] = json.dumps(control_body)
+                        self.assertEqual(oracles.get("browser.identity").decide(anonymous).status, "unprovable")
+                        unattributed = json.loads(json.dumps(ev))
+                        after_body = json.loads(unattributed["after"]["body"])
+                        after_body["email"] = "other@lab.invalid"
+                        unattributed["after"]["body"] = json.dumps(after_body)
+                        self.assertEqual(oracles.get("browser.identity").decide(unattributed).status, "inconclusive")
+                        no_identity = json.loads(json.dumps(ev))
+                        no_identity["dom"] = no_identity["dom"].replace(
+                            'data-hx-identity="alice-sealed-nonce"', 'data-hx-identity="other"'
+                        )
+                        self.assertEqual(oracles.get("browser.identity").decide(no_identity).status, "inconclusive")
+                        missing_origin = json.loads(json.dumps(ev))
+                        for decision in missing_origin["browser_decisions"]:
+                            if "account/email" in decision["target"]:
+                                decision["origin"] = ""
+                        self.assertEqual(oracles.get("browser.identity").decide(missing_origin).status, "inconclusive")
+            finally:
+                server.stop()
+        server = LabServer(patched=False).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, server.port, second_origin=True)
+                _, verdict = oracles.get("browser.identity").run(
+                    ctx, self._case_params("decoy.csrf-no-effect", server.base), stability=1
+                )
+                self.assertEqual(verdict.status, "refuted", verdict.reason)
+        finally:
+            server.stop()
+
+    def test_authenticated_xss_validates_before_writing(self):
+        server = LabServer(patched=False).start()
+        try:
+            for invalid in ("marker", "next"):
+                with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as tmp:
+                    ctx = self.ctx(tmp, server.port)
+                    params = self._case_params("authxss", server.base)
+                    if invalid == "marker":
+                        del params["identity_marker"]
+                    else:
+                        params["login_url"] = params["login_url"].replace("{next}", "")
+                    with self.assertRaises(ValueError):
+                        oracles.get("xss.execute").run(ctx, params, stability=1)
+                    self.assertEqual(server.lab.comments, [])
+        finally:
+            server.stop()
+
+    def test_browser_runtime_markers_exclude_static_source(self):
+        nonce = "abc123"
+        static = f'<div data-hx="{nonce}"></div><script>document.documentElement.setAttribute(\'data-hx\',\'{nonce}\')</script>'
+        ev = {
+            "nonce": nonce, "login_url": None,
+            "page": proof_response(200, static, "sha"),
+            "dom": f'<html data-hx="{nonce}"><body>{static}</body></html>',
+        }
+        verdict = oracles.get("xss.execute").decide(ev)
+        self.assertNotEqual(verdict.status, "proven", verdict.reason)
+        self.assertFalse(oracles._runtime_attribute(
+            f'<html data-hx="{nonce}">', f'<div data-hx="{nonce}">', "data-hx", nonce
+        ))
+        self.assertTrue(oracles._runtime_attribute(
+            f'<html data-hx="{nonce}">', "<script>run()</script>", "data-hx", nonce
+        ))
+        truncated = json.loads(json.dumps(ev))
+        truncated["page"]["body_artifact"] = "art_large"
+        self.assertEqual(oracles.get("xss.execute").decide(truncated).status, "inconclusive")
+        with mock.patch.object(oracles, "browser_executable", return_value="/chrome"), \
+                mock.patch.object(oracles.subprocess, "run") as run:
+            run.return_value = mock.Mock(stdout="<html>Á</html>", stderr="")
+            dom, error, decisions = oracles._browser_dom("http://127.0.0.1/")
+            self.assertEqual(dom, "<html>Á</html>")
+            self.assertEqual(error, "")
+            self.assertEqual(decisions, [])
+            self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
+            self.assertEqual(run.call_args.kwargs["errors"], "replace")
+
+    def test_browser_identity_validates_params_and_second_origin_scope(self):
+        for name in ("corsbrowser", "csrf"):
+            with self.subTest(same_origin=name), tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, self.vuln.port, second_origin=True)
+                params = self._case_params(name, self.vuln.base)
+                params["attack_url"] = params["attack_url"].replace("localhost", "127.0.0.1")
+                with self.assertRaisesRegex(ValueError, "differ from the target origin"):
+                    oracles.get("browser.identity").run(ctx, params, stability=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            with self.assertRaises(PermissionError):
+                oracles.get("browser.identity").run(
+                    ctx, self._case_params("corsbrowser", self.vuln.base), stability=1
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port, second_origin=True)
+            params = self._case_params("corsbrowser", self.vuln.base)
+            params["attack_url"] = params["attack_url"].replace("&identity={identity}", "")
+            with self.assertRaisesRegex(ValueError, "identity"):
+                oracles.get("browser.identity").run(ctx, params, stability=1)
+            params = self._case_params("corsbrowser", self.vuln.base)
+            del params["headers_a"]
+            with self.assertRaisesRegex(ValueError, "identity_a or headers_a"):
+                oracles.get("browser.identity").run(ctx, params, stability=1)
 
     def test_replay_matches_recorded_verdict(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -455,6 +1067,130 @@ class OracleIntegrationTest(unittest.TestCase):
             )
             self.assertEqual(v.status, "refuted", v.reason)
 
+    def test_classproof_cases_prove_and_replay_with_class_scoped_keys(self):
+        from hx import bench
+
+        cases = [c for c in bench.seeded_cases() if c.oracle == "http.classproof"]
+        self.assertEqual(len(cases), 8)
+        for case in cases:
+            with self.subTest(case=case.name), tempfile.TemporaryDirectory() as tmp:
+                ctx = self.ctx(tmp, self.vuln.port)
+                params = case.resolved(self.vuln.base)
+                oracle = oracles.get(case.oracle)
+                ev, verdict = oracle.run(ctx, params, stability=1)
+                self.assertEqual((verdict.status, verdict.grade), ("proven", "A"), verdict.reason)
+                self.assertTrue(verdict.finding_key.startswith(params["class"] + "|"), verdict.finding_key)
+                replayed = oracle.decide(json.loads(json.dumps(ev)))
+                self.assertEqual((replayed.status, replayed.grade), (verdict.status, verdict.grade))
+                if params["class"] == "cache":
+                    self.assertEqual(len(ev["control"]), 3)
+                if params["class"] == "jwt":
+                    self.assertEqual(ev["baseline"][0]["status"], 401)
+
+    def test_sqli_classproof_refuses_innocent_words(self):
+        self.assertTrue(oracles._sql_predicate_shape("1 AND 1=1"))
+        self.assertTrue(oracles._sql_predicate_shape("1 OR 1"))
+        self.assertFalse(oracles._sql_predicate_shape("alice AND bob"))
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            _, verdict = oracles.get("http.classproof").run(ctx, {
+                "class": "sqli",
+                "url_template": self.vuln.base + "/search?q={value}",
+                "value": "alice",
+                "benign": "bob",
+                "baseline": "alice",
+                "marker": "alice",
+                "repeats": 1,
+            }, stability=1)
+            self.assertEqual(verdict.status, "unprovable", verdict.reason)
+            self.assertIn("boolean predicate", verdict.reason)
+
+    def test_cache_classproof_refuses_reflection_without_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            _, verdict = oracles.get("http.classproof").run(ctx, {
+                "class": "cache",
+                "url_template": self.vuln.base + "/reset?email=alice@lab.invalid",
+                "control_url": self.vuln.base + "/reset?email=bob@lab.invalid&clean={nonce}",
+                "marker": "evil.invalid",
+                "headers_test": {"Host": "evil.invalid"},
+                "headers_control": {"Host": "lab.invalid"},
+            }, stability=1)
+            self.assertEqual(verdict.status, "refuted", verdict.reason)
+            self.assertIn("victim", verdict.reason)
+
+    def test_jwt_classproof_accepts_redirect_refusals(self):
+        from hx import bench
+
+        ev = {
+            "kind": "jwt",
+            "values": {"marker": "panel", "expect_alg": "none"},
+            "test": [proof_response(200, "panel", "t", request_headers={"Authorization": "Bearer " + bench.jwt_none()})],
+            "control": [proof_response(302, "", "c", headers={"location": "/login"})],
+            "baseline": [proof_response(302, "", "a", headers={"location": "/login"})],
+        }
+        verdict = oracles.get("http.classproof").decide(ev)
+        self.assertEqual((verdict.status, verdict.grade), ("proven", "A"), verdict.reason)
+
+    def test_jwt_classproof_merges_identity_into_token_arms(self):
+        from hx import bench
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            params = bench.cases(["auth"])[0].resolved(self.vuln.base)
+            params.update(headers_a={"Cookie": "sid=alice"}, repeats=1)
+            ev, verdict = oracles.get("http.classproof").run(ctx, params, stability=1)
+            self.assertEqual(verdict.status, "proven", verdict.reason)
+            for arm in ("test", "control"):
+                self.assertEqual(ev[arm][0]["request_headers"].get("Cookie"), "sid=alice")
+            self.assertNotIn("Cookie", ev["baseline"][0]["request_headers"])
+
+    def test_cache_classproof_allows_dynamic_victim_bodies(self):
+        ev = {
+            "kind": "cache",
+            "values": {"marker": "evil.invalid"},
+            "baseline": [proof_response(200, "clean", "clean")],
+            "test": [proof_response(200, "evil.invalid", "attack")],
+            "control": [
+                proof_response(200, "evil.invalid csrf-1", "v1"),
+                proof_response(200, "evil.invalid csrf-2", "v2"),
+            ],
+        }
+        verdict = oracles.get("http.classproof").decide(ev)
+        self.assertEqual((verdict.status, verdict.grade), ("proven", "A"), verdict.reason)
+        self.assertIn("2/2", verdict.reason)
+
+    def test_traversal_classproof_accepts_soft_404(self):
+        ev = {
+            "kind": "traversal",
+            "values": {
+                "value": "../secret.txt", "benign": "../missing.txt", "baseline": "readme.txt",
+                "marker": "lab-secret",
+            },
+            "test": [proof_response(200, "lab-secret", "t")],
+            "control": [proof_response(200, "missing", "c")],
+            "baseline": [proof_response(200, "public", "b")],
+        }
+        verdict = oracles.get("http.classproof").decide(ev)
+        self.assertEqual((verdict.status, verdict.grade), ("proven", "A"), verdict.reason)
+
+    def test_patched_jwt_twin_verifies_hs256(self):
+        from lab.app import Lab, _b64, _make_jwt
+
+        forged = _b64({"alg": "HS256", "typ": "JWT"}) + "." + _b64({"sub": "admin", "role": "admin"}) + ".forged"
+        self.assertTrue(Lab(patched=False).admin_ok("Bearer " + forged))
+        self.assertFalse(Lab(patched=True).admin_ok("Bearer " + forged))
+        self.assertTrue(Lab(patched=True).admin_ok("Bearer " + _make_jwt("HS256")))
+
+    def test_http_diff_rejects_zero_repeats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            with self.assertRaises(ValueError):
+                oracles.get("http.diff").run(ctx, {
+                    "url_template": self.vuln.base + "/health?x={value}",
+                    "repeats": 0,
+                }, stability=1)
+
 
 class ExecTest(unittest.TestCase):
     def test_scope_denies_before_execution(self):
@@ -465,6 +1201,7 @@ class ExecTest(unittest.TestCase):
             self.assertTrue(res.get("denied"))
             self.assertEqual(res["exit_code"], 126)
 
+    @unittest.skipIf(os.name == "nt", "POSIX session IDs are unavailable on Windows")
     def test_shell_cannot_signal_the_harness(self):
         """The agent runs in its own process group, so pkill -f cannot take us down with it."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -539,7 +1276,7 @@ class DefenseOracleTest(unittest.TestCase):
         {"ts": 4, "event": {"EventID": "1", "Hostname": "ws-03", "User": "carol", "CommandLine": "netstat -an"}},
     ]
 
-    def _run(self, rule, attack=None, benign=None):
+    def _run(self, rule, attack=None, benign=None, return_ev=False):
         tmp = tempfile.mkdtemp()
         paths = {}
         for name, rows in (("attack", attack or self.ATTACK), ("benign", benign or self.BENIGN)):
@@ -555,12 +1292,29 @@ class DefenseOracleTest(unittest.TestCase):
         if benign is not False:
             params["benign_file"] = paths["benign"]
         ctx = oracles.Ctx(make_scope(tmp, 9999), Evidence(tmp))
-        return oracles.get("detection.replay").run(ctx, params)[1]
+        result = oracles.get("detection.replay").run(ctx, params)
+        return result if return_ev else result[1]
 
     def test_good_rule_is_proven(self):
         v = self._run({"name": "priv-whoami", "logic": {"CommandLine": "/priv"}})
         self.assertEqual(v.status, "proven", v.reason)
         self.assertEqual(v.grade, "A")
+
+    def test_shipped_example_is_proven_with_default_mutations(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        example = os.path.join(root, "examples", "detection")
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = oracles.Ctx(make_scope(tmp, 9999), Evidence(tmp))
+            _, verdict = oracles.get("detection.replay").run(
+                ctx,
+                {
+                    "rule_file": os.path.join(example, "rule.json"),
+                    "attack_file": os.path.join(example, "attack.jsonl"),
+                    "benign_file": os.path.join(example, "benign.jsonl"),
+                },
+                stability=1,
+            )
+        self.assertEqual((verdict.status, verdict.grade), ("proven", "A"), verdict.reason)
 
     def test_noisy_rule_is_refuted(self):
         v = self._run({"name": "any-process", "logic": {"EventID": "1"}})
@@ -579,6 +1333,62 @@ class DefenseOracleTest(unittest.TestCase):
     def test_missing_benign_window_is_not_proof(self):
         v = self._run({"name": "priv-whoami", "logic": {"CommandLine": "/priv"}}, benign=False)
         self.assertEqual(v.status, "inconclusive", v.reason)
+
+    def test_replay_recomputes_hits_from_recorded_inputs(self):
+        ev, _ = self._run({"name": "priv-whoami", "logic": {"CommandLine": "/priv"}}, return_ev=True)
+        ev["attack_hits"] = 0
+        ev["benign_hits"] = 999
+        ev["mutated_hits"] = 0
+        replayed = oracles.get("detection.replay").decide(json.loads(json.dumps(ev)))
+        self.assertEqual(replayed.status, "proven", replayed.reason)
+        self.assertEqual(replayed.evidence["metrics"]["attack_hits"], 2)
+        self.assertTrue(replayed.evidence["metrics"]["mutations"])
+
+    def test_payload_mutations_refute_literal_rules_and_allow_general_ones(self):
+        attack = [{"ts": 1, "event": {"EventID": "1", "CommandLine": "whoami /priv"}}]
+        literal = self._run({"logic": {"CommandLine": "^whoami /priv$"}}, attack=attack)
+        self.assertEqual(literal.status, "refuted", literal.reason)
+        self.assertIn("mutation CommandLine", literal.reason)
+        general = self._run({"logic": {"CommandLine": r'"?whoami"?\s+/priv'}}, attack=attack)
+        self.assertEqual(general.status, "proven", general.reason)
+
+    def test_invalid_rule_and_event_inputs_are_errors(self):
+        with self.assertRaises(ValueError):
+            self._run({"logic": {"CommandLine": "["}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.jsonl")
+            with open(path, "w") as f:
+                f.write("{not-json\n")
+            with self.assertRaises(ValueError):
+                oracles._read_events(path)
+
+
+class TelemetryTest(unittest.TestCase):
+    def test_structured_events_cover_outcome_and_exclude_export(self):
+        server = LabServer(telemetry=True).start()
+        try:
+            with urllib.request.urlopen(server.base + "/file?name=../secret.txt", timeout=5) as response:
+                response.read()
+            with urllib.request.urlopen(server.base + "/_events", timeout=5) as response:
+                rows = [json.loads(line) for line in response.read().decode().splitlines()]
+            self.assertEqual(len(rows), 1)
+            event = rows[0]["event"]
+            self.assertEqual(event["path"], "/file")
+            self.assertEqual(event["status"], 200)
+            self.assertIn("lab-secret-0001", event["body_preview"])
+            self.assertEqual(event["query"], "name=../secret.txt")
+            self.assertEqual(len(event["body_sha"]), 16)
+        finally:
+            server.stop()
+
+    def test_telemetry_is_disabled_by_default(self):
+        server = LabServer().start()
+        try:
+            with urllib.request.urlopen(server.base + "/health", timeout=5) as response:
+                response.read()
+            self.assertEqual(server.lab.events, [])
+        finally:
+            server.stop()
 
 
 class ProviderTest(unittest.TestCase):
@@ -617,12 +1427,17 @@ class SurfaceTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             surface = Surface(os.path.join(tmp, "s.jsonl"))
+            surface.add("http://other.test/profile/alice")
             surface.add("http://h.test/profile/alice")
             surface.add("http://h.test/profile/bob")
             surface.add("http://h.test/profile/carol")
-            rows = [e.template for e in surface.all()]
+            entries = surface.all()
+            rows = [e.template for e in entries]
             self.assertEqual(rows.count("/profile/{id}"), 1)
             self.assertNotIn("/profile/bob", rows)
+            other = next(e for e in entries if e.host == "other.test")
+            self.assertEqual(other.template, "/profile/alice")
+            self.assertTrue(other.key.startswith("http://other.test"))
 
     def test_crawl_finds_routes_the_model_would_have_guessed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -630,9 +1445,37 @@ class SurfaceTest(unittest.TestCase):
             scope = make_scope(tmp, self.lab.port)
             result = surface.crawl(self.lab.base, scope)
             keys = [e.key for e in surface.all()]
+            templates = [e.template for e in surface.all()]
             self.assertTrue(any("/profile/{id}" in k for k in keys), keys)
             self.assertTrue(any(k.endswith("/fetch") for k in keys), keys)
+            self.assertIn("/api/config", templates)
+            self.assertIn("/api/profile", templates)
+            self.assertIn("/profile/update", templates)
+            self.assertIn("/graphql", templates)
+            self.assertNotIn("/api/{id}", templates)
             self.assertGreaterEqual(result["new"], 3)
+
+    def test_authenticated_crawl_discovers_and_labels_identity_gated_routes(self):
+        from hx.scope import Scope, default_scope_doc
+
+        with tempfile.TemporaryDirectory() as anon_tmp, tempfile.TemporaryDirectory() as auth_tmp:
+            anon = Surface(os.path.join(anon_tmp, "surface.jsonl"))
+            anon.crawl(self.lab.base, make_scope(anon_tmp, self.lab.port))
+            self.assertFalse(any(e.template == "/account" for e in anon.all()))
+
+            doc = default_scope_doc("127.0.0.1", self.lab.port)
+            doc["identities"] = {
+                "alice": {"headers": {"Cookie": "sid=alice"}},
+                "bob": {"headers": {"Cookie": "sid=bob"}},
+            }
+            scope = Scope(doc, os.path.join(auth_tmp, "scope.json"))
+            scope.save(os.path.join(auth_tmp, "scope.json"))
+            authenticated = Surface(os.path.join(auth_tmp, "surface.jsonl"))
+            for identity in ("alice", "bob"):
+                result = authenticated.crawl(self.lab.base, scope, identity=identity)
+                self.assertEqual(result["identity"], identity)
+            entry = next(e for e in authenticated.all() if e.template == "/account")
+            self.assertEqual(entry.identities, ["alice", "bob"])
 
     def test_crawl_respects_scope(self):
         from hx.scope import Scope, default_scope_doc
@@ -722,11 +1565,16 @@ class PlanTest(unittest.TestCase):
 
         entries = [
             Entry(key="a", scheme="http", host="h", port=8000, method="GET", template="/profile/{id}", params=[]),
-            Entry(key="b", scheme="http", host="h", port=8000, method="GET", template="/go", params=["next"]),
-            Entry(key="c", scheme="http", host="h", port=8000, method="GET", template="/fetch", params=["url"]),
+            Entry(key="b", scheme="http", host="h", port=8000, method="GET", template="/go", params=["format", "next"]),
+            Entry(key="c", scheme="http", host="h", port=8000, method="GET", template="/fetch", params=["format", "url"]),
             Entry(key="d", scheme="http", host="h", port=8000, method="POST", template="/update", params=["email"]),
             Entry(key="e", scheme="http", host="h", port=8000, method="GET", template="/me", params=[]),
             Entry(key="f", scheme="http", host="h", port=8000, method="GET", template="/health", params=[]),
+            Entry(key="g", scheme="http", host="h", port=8000, method="GET", template="/search", params=["q"]),
+            Entry(key="h", scheme="http", host="h", port=8000, method="GET", template="/file", params=["format", "name"]),
+            Entry(key="i", scheme="http", host="h", port=8000, method="GET", template="/admin", params=[]),
+            Entry(key="j", scheme="http", host="h", port=8000, method="GET", template="/mirror", params=["x"]),
+            Entry(key="k", scheme="http", host="h", port=8000, method="GET", template="/badminton", params=[]),
         ]
         proposals = plan(entries, identities=["alice", "bob"])
         by_oracle = {}
@@ -736,13 +1584,63 @@ class PlanTest(unittest.TestCase):
         self.assertIn("ssrf.oob", by_oracle)                   # url-shaped parameter
         self.assertIn("state.delta", by_oracle)                # write with a read endpoint to check
         self.assertIn("xss.execute", by_oracle)                # write rendered back
-        redirect = [p for p in by_oracle["http.diff"] if "next" in json.dumps(p)][0]
+        classproofs = by_oracle["http.classproof"]
+        self.assertEqual(
+            {p["params"]["class"] for p in classproofs},
+            {"redirect", "sqli", "traversal", "jwt"},
+        )
+        redirect = [p for p in classproofs if p["params"]["class"] == "redirect"][0]
         self.assertFalse(redirect["params"].get("follow", True), "a redirect must not be followed")
+        self.assertIn("?next={value}", redirect["params"]["url_template"])
+        traversal = [p for p in classproofs if p["params"]["class"] == "traversal"][0]
+        self.assertIn("?name={value}", traversal["params"]["url_template"])
+        self.assertIn("?url={canary}", by_oracle["ssrf.oob"][0]["params"]["url_template"])
+        self.assertEqual(by_oracle["xss.execute"][0]["params"]["view_path"], "/profile/{id}")
+        jwt = [p for p in classproofs if p["params"]["class"] == "jwt"]
+        self.assertTrue(all("badminton" not in p["params"]["url_template"] for p in jwt))
+        self.assertIn("http.diff", by_oracle, "an unknown parameter shape keeps the generic differential")
         # static routes do not each earn a probe; they get one advisory line
         self.assertEqual(len([p for p in proposals if not p["oracle"]]), 1)
         self.assertTrue(any("static GET" in p["why"] for p in proposals if not p["oracle"]))
         cmds = plan_commands(proposals)
         self.assertTrue(all(c.startswith(("hx oracle run", "# ")) for c in cmds))
+        import shlex
+
+        from hx.cli import _params
+
+        redirect_cmd = next(c for c in cmds if "class=redirect" in c)
+        tokens = shlex.split(redirect_cmd)
+        pairs = [tokens[i + 1] for i, token in enumerate(tokens) if token == "--param"]
+        self.assertIs(_params(pairs, None)["follow"], False)
+
+    def test_plan_proposes_graphql_body_authorization_controls(self):
+        from hx.surface import Entry, plan, plan_commands
+
+        entry = Entry(
+            key="g", scheme="http", host="graphql.example.com", port=8000, method="POST", template="/graphql",
+            params=["query"], identities=["alice", "bob"],
+        )
+        proposal = next(p for p in plan([entry], identities=["alice", "bob"]) if p["oracle"] == "idor.differential")
+        params = proposal["params"]
+        self.assertEqual(params["base"], "http://graphql.example.com:8000")
+        self.assertEqual(params["path_other"], params["path_own"])
+        self.assertEqual(params["path_other"], params["path_missing"])
+        self.assertEqual(params["identity_b"], "bob")
+        for name in ("body_other", "body_own", "body_missing", "nonce_path"):
+            self.assertTrue(params[name].startswith("{$"))
+        command = plan_commands([proposal])[0]
+        self.assertTrue(command.startswith("hx oracle run idor.differential"))
+        for name in ("body_other", "body_own", "body_missing", "nonce_path"):
+            self.assertIn(name + "=", command)
+
+    def test_plan_prefers_the_identity_that_discovered_the_entry(self):
+        from hx.surface import Entry, plan
+
+        entry = Entry(key="a", scheme="http", host="h", port=8000, method="GET",
+                      template="/go", params=["next"], identities=["alice"])
+        proposals = plan([entry], identities=["bob", "carol"])
+        self.assertTrue(proposals)
+        self.assertTrue(all(p["params"].get("identity_a", "alice") == "alice" for p in proposals))
 
     def test_plan_needs_no_read_endpoint_to_propose_an_injection_probe(self):
         from hx.surface import Entry, plan
@@ -785,6 +1683,39 @@ class PromptTest(unittest.TestCase):
         self.assertIn("30 tool calls", prompt)
         self.assertIn("$5.00", prompt)
 
+    def test_corroboration_and_single_claim_path_are_explicit(self):
+        from hx.prompt import system_prompt
+
+        prompt = system_prompt({"id": "eng", "targets": []}, "offense")
+        self.assertIn("second, different oracle", prompt)
+        self.assertIn("observed", prompt)
+        self.assertIn("--claim <id>", prompt)
+        self.assertNotIn("Record each hypothesis before you test it", prompt)
+
+    def test_prompt_predicts_and_addresses_criticism(self):
+        from hx.prompt import system_prompt
+
+        prompt = system_prompt({"id": "eng", "targets": []}, "offense")
+        self.assertIn("predict the strongest criticism", prompt)
+        self.assertIn("control, or an explicit limitation", prompt)
+        self.assertIn("never invent a rebuttal or claim untested coverage", prompt.lower())
+
+    def test_concise_output_and_accurate_affordances_are_explicit(self):
+        from hx.prompt import system_prompt
+
+        eng = {"id": "eng", "targets": []}
+        offense = system_prompt(eng, "offense")
+        defense = system_prompt(eng, "defense")
+        self.assertIn("Be concise; do not be verbose.", offense)
+        self.assertIn("status, evidence, and the next action", offense)
+        self.assertIn("one short line of intent", offense)
+        self.assertIn("parameterless static GETs collapse", offense)
+        self.assertIn("into one advisory", offense)
+        self.assertIn("starts its own listener", offense)
+        self.assertIn("hx surface writes", offense)
+        self.assertIn("identifier_fields=[]", defense)
+        self.assertIn("non-vacuous mutation", defense)
+
 
 class EgressProxyTest(unittest.TestCase):
     """The proxy is a policy boundary; it had zero coverage until this test."""
@@ -808,8 +1739,9 @@ class EgressProxyTest(unittest.TestCase):
                 opener = urllib.request.build_opener(
                     urllib.request.ProxyHandler({"http": f"http://{proxy.host}:{proxy.port}"})
                 )
-                with opener.open(f"{self.lab.base}/health", timeout=10) as resp:
-                    self.assertEqual(resp.status, 200)
+                with mock.patch("urllib.request.proxy_bypass", return_value=False):
+                    with opener.open(f"{self.lab.base}/health", timeout=10) as resp:
+                        self.assertEqual(resp.status, 200)
                 self.assertTrue(any(d["allow"] for d in proxy.decisions))
             finally:
                 proxy.stop()
@@ -915,7 +1847,7 @@ class RunCommandTest(unittest.TestCase):
                         [
                             {
                                 "text": "through the proxy",
-                                "cmd": f'printf %s "$HTTP_PROXY" > {tmp}/proxy.txt; '
+                                "cmd": 'printf %s "$HTTP_PROXY" > proxy.txt; '
                                        f'curl -s -o /dev/null -w "%{{http_code}}" -x "$HTTP_PROXY" {lab.base}/health',
                             },
                             {"text": "done"},
@@ -1005,6 +1937,206 @@ class StateDeltaTest(unittest.TestCase):
             lab.stop()
 
 
+class RaceLimitTest(unittest.TestCase):
+    def _ctx(self, lab, tmp):
+        return oracles.Ctx(make_scope(tmp, lab.port), Evidence(tmp), timeout=5)
+
+    def _params(self, lab, name="race"):
+        from hx import bench
+
+        return next(case for case in bench.CASES if case.name == name).resolved(lab.base)
+
+    def test_race_limit_proven_inconclusive_and_replay(self):
+        for patched, expected, grade in ((False, "proven", "A"), (True, "inconclusive", "C")):
+            server = LabServer(patched=patched).start()
+            try:
+                with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                    ctx = self._ctx(server, tmp)
+                    ev, verdict = oracles.get("race.limit").run(ctx, self._params(server), stability=1)
+                    chain_ok, chain_message = ctx.evidence.verify_chain()
+                    self.assertTrue(chain_ok, chain_message)
+                    self.assertEqual((verdict.status, verdict.grade), (expected, grade), verdict.reason)
+                    self.assertTrue(verdict.finding_key.endswith("/coupon/{id}/redeem"))
+                    replayed = oracles.get("race.limit").decide(json.loads(json.dumps(ev)))
+                    self.assertEqual((replayed.status, replayed.grade), (expected, grade))
+                    for forged in (False, True):
+                        altered = json.loads(json.dumps(ev))
+                        for index, response in enumerate(altered["attack"]["responses"]):
+                            if forged:
+                                response["timing"] = {
+                                    "start_at": 1.0, "sent_at": 1.0 + index, "received_at": 10.0 + index,
+                                }
+                            else:
+                                response.pop("timing", None)
+                        replayed = oracles.get("race.limit").decide(altered)
+                        self.assertEqual((replayed.status, replayed.grade), (expected, grade))
+                    self.assertEqual(
+                        [response["status"] for response in ev["control"]["responses"]], [200, 409]
+                    )
+                    if expected == "proven":
+                        self.assertEqual(json.loads(ev["attack"]["after"]["body"])["count"], 2)
+                        self.assertIn("mode parameter 'mode'", verdict.reason)
+                        for tokens in (["wrong"], [ev["attack"]["tokens"][0]] * 2):
+                            wrong = json.loads(json.dumps(ev))
+                            wrong["attack"]["after"]["body"] = json.dumps({"count": 2, "tokens": tokens})
+                            self.assertEqual(oracles.get("race.limit").decide(wrong).status, "inconclusive")
+                        bad_control = json.loads(json.dumps(ev))
+                        bad_control["control"]["after"]["body"] = json.dumps({"count": 2, "tokens": ["a", "b"]})
+                        self.assertEqual(oracles.get("race.limit").decide(bad_control).status, "inconclusive")
+                        nonconcurrent = json.loads(json.dumps(ev))
+                        nonconcurrent["mode"] = "sequential"
+                        self.assertEqual(oracles.get("race.limit").decide(nonconcurrent).status, "inconclusive")
+                        transport = json.loads(json.dumps(ev))
+                        transport["attack"]["responses"][0]["status"] = 0
+                        self.assertEqual(oracles.get("race.limit").decide(transport).status, "unprovable")
+                    else:
+                        self.assertEqual(json.loads(ev["attack"]["after"]["body"])["count"], 1)
+                        self.assertIn("cannot prove absence", verdict.reason)
+            finally:
+                server.stop()
+
+    def test_race_sequential_decoy_is_inconclusive_on_both_builds(self):
+        for patched in (False, True):
+            server = LabServer(patched=patched).start()
+            try:
+                with self.subTest(patched=patched), tempfile.TemporaryDirectory() as tmp:
+                    ev, verdict = oracles.get("race.limit").run(
+                        self._ctx(server, tmp), self._params(server, "decoy.race-sequential"), stability=1
+                    )
+                    self.assertEqual((verdict.status, verdict.grade), ("inconclusive", "C"), verdict.reason)
+                    self.assertIn("no race window", verdict.reason)
+                    self.assertEqual(
+                        [response["status"] for response in ev["attack"]["responses"]], [200, 409]
+                    )
+                    self.assertEqual(json.loads(ev["attack"]["after"]["body"])["count"], 1)
+            finally:
+                server.stop()
+
+    def test_race_never_refutes_and_ledger_stays_open(self):
+        base = {
+            "mode": "concurrent", "mode_param": None, "value_path": "count", "tokens_path": "tokens",
+            "attack": {
+                "tokens": ["a", "b"], "responses": [{"status": 200}, {"status": 200}],
+                "after": {"status": 200, "body": json.dumps({"count": 2, "tokens": ["a", "b"]})},
+            },
+            "control": {
+                "tokens": ["c", "d"], "responses": [{"status": 200}, {"status": 409}],
+                "after": {"status": 200, "body": json.dumps({"count": 1, "tokens": ["c"]})},
+            },
+        }
+        for mode in ("concurrent", "sequential"):
+            for statuses in ([200, 200], [200, 409], [409, 200], [500, 500]):
+                for count, tokens in ((0, []), (1, ["a"]), (2, ["a", "b"]), (2, ["a", "a"])):
+                    candidate = json.loads(json.dumps(base))
+                    candidate["mode"] = mode
+                    for response, status in zip(candidate["attack"]["responses"], statuses):
+                        response["status"] = status
+                    candidate["attack"]["after"]["body"] = json.dumps({"count": count, "tokens": tokens})
+                    self.assertNotEqual(oracles.get("race.limit").decide(candidate).status, "refuted")
+        held = json.loads(json.dumps(base))
+        held["attack"]["responses"][1]["status"] = 409
+        held["attack"]["after"]["body"] = json.dumps({"count": 1, "tokens": ["a"]})
+        verdict = oracles.get("race.limit").decide(held)
+        self.assertEqual((verdict.status, verdict.grade), ("inconclusive", "C"))
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(os.path.join(tmp, "ledger.jsonl"))
+            claim = ledger.assert_claim("race", "race")
+            attached = ledger.attach(claim["id"], _verdict(
+                "race.limit", verdict.status, verdict.grade, verdict.reason, "race|local|/coupon/{id}/redeem"
+            ))
+            self.assertEqual(attached["status"], "observed")
+
+    def test_race_identity_user_agent_is_consistent(self):
+        server = LabServer(patched=False).start()
+        try:
+            for label, headers, expected in (
+                ("default", None, oracles.Ctx.UA),
+                ("exact", {"User-Agent": "identity-agent/1"}, "identity-agent/1"),
+                ("lower", {"user-agent": "identity-agent/2"}, "identity-agent/2"),
+            ):
+                with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                    ctx = self._ctx(server, tmp)
+                    params = self._params(server)
+                    if headers is not None:
+                        params["headers_a"] = headers
+                    ev, verdict = oracles.get("race.limit").run(ctx, params, stability=1)
+                    self.assertEqual((verdict.status, verdict.grade), ("proven", "A"), verdict.reason)
+                    responses = (
+                        ev["attack"]["responses"] + [ev["attack"]["after"]]
+                        + ev["control"]["responses"] + [ev["control"]["after"]]
+                    )
+                    self.assertEqual(len(responses), 6)
+                    for response in responses:
+                        uas = [
+                            value for key, value in (response.get("request_headers") or {}).items()
+                            if key.lower() == "user-agent"
+                        ]
+                        self.assertEqual(uas, [expected])
+        finally:
+            server.stop()
+
+    def test_race_workers_have_a_total_deadline(self):
+        import http.server
+        import time
+
+        from hx.race import run_pair
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.server.release.wait(10)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except OSError:
+                    pass
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        server.daemon_threads = True
+        server.release = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/slow"
+        specs = [{"url": url, "method": "POST", "headers": {}, "body": "", "timeout": 10} for _ in range(2)]
+        started = time.monotonic()
+        try:
+            results = run_pair(specs, timeout=2)
+            elapsed = time.monotonic() - started
+        finally:
+            server.release.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=1)
+        self.assertLess(elapsed, 4)
+        self.assertEqual([result["status"] for result in results], [0, 0])
+        self.assertTrue(all("deadline" in result["error"] for result in results), results)
+
+    def test_race_validation_happens_before_requests(self):
+        server = LabServer(patched=False).start()
+        try:
+            for invalid in ("path", "read_path", "body", "mode", "mode_param", "headers_a"):
+                with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as tmp:
+                    params = self._params(server)
+                    if invalid in ("path", "read_path"):
+                        params[invalid] = params[invalid].replace("{race}", "fixed")
+                    elif invalid == "body":
+                        params["body"] = []
+                    elif invalid == "mode_param":
+                        params["mode_param"] = "bad name"
+                    elif invalid == "headers_a":
+                        params["headers_a"] = {"User-Agent": "one", "user-agent": "two"}
+                    else:
+                        params["mode"] = "invalid"
+                    with self.assertRaises(ValueError):
+                        oracles.get("race.limit").run(self._ctx(server, tmp), params, stability=1)
+                    self.assertEqual(server.lab.coupons, {})
+        finally:
+            server.stop()
+
+
 class CorroborationTest(unittest.TestCase):
     """A grade-B differential is a signal: two different files produce one. Only corroboration banks it."""
 
@@ -1055,7 +2187,7 @@ class CorroborationTest(unittest.TestCase):
 class BenchTest(unittest.TestCase):
     """The scorecard is the artefact; if it stops being sound, the claims are worthless."""
 
-    def test_every_seeded_case_proves_on_vuln_and_refutes_on_patched(self):
+    def test_every_seeded_case_proves_and_patched_controls_match_expectations(self):
         from hx import bench
 
         card = bench.oracle_track()
@@ -1063,7 +2195,9 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(c["false_positive"], 0, [row["case"] for row in card["rows"] if not row["ok"]])
         self.assertEqual(c["errors"], 0)
         self.assertEqual(c["detected"], c["seeded"], [row["case"] for row in card["rows"] if row["vuln"]["status"] != "proven"])
-        self.assertEqual(c["refuted_on_patched"], c["seeded"])
+        self.assertEqual(c["patched_as_expected"], c["seeded"])
+        race = next(row for row in card["rows"] if row["case"] == "race")
+        self.assertEqual(race["patched"]["status"], "inconclusive")
         self.assertEqual(r["sound"], 1.0)
         self.assertGreaterEqual(c["seeded"], 10, "the bench must cover at least ten seeded classes")
 
@@ -1075,6 +2209,38 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(card["counts"]["false_positive"], 0)
         for row in card["rows"]:
             self.assertEqual(row["vuln"]["status"], "refuted", row)
+
+    def test_closed_loop_detection_grades_attack_patched_and_near_miss(self):
+        from unittest import mock
+
+        from hx import bench
+
+        seen = []
+        original_collect = oracles.DetectionReplay.collect
+
+        def recording_collect(oracle, ctx, params):
+            seen.append(params)
+            return original_collect(oracle, ctx, params)
+
+        with mock.patch.object(oracles.DetectionReplay, "collect", recording_collect):
+            card = bench.oracle_track(
+                only=["detection.traversal", "detection.decoy.noisy", "detection.decoy.literal"]
+            )
+        self.assertEqual(card["counts"]["cases"], 3)
+        self.assertEqual(card["counts"]["seeded"], 0)
+        self.assertEqual(card["counts"]["defensive"], 3)
+        self.assertEqual(card["counts"]["false_positive"], 0)
+        self.assertEqual(card["rates"]["sound"], 1.0)
+        self.assertTrue(seen)
+        self.assertTrue(all("identifier_fields" not in params for params in seen))
+        rows = {row["case"]: row for row in card["rows"]}
+        self.assertEqual(rows["detection.traversal"]["vuln"]["status"], "proven")
+        self.assertEqual(rows["detection.traversal"]["patched"]["status"], "refuted")
+        self.assertEqual(rows["detection.decoy.noisy"]["vuln"]["status"], "refuted")
+        self.assertEqual(rows["detection.decoy.noisy"]["patched"]["status"], "refuted")
+        self.assertEqual(rows["detection.decoy.literal"]["vuln"]["status"], "refuted")
+        self.assertIn("mutation body_preview/context", rows["detection.decoy.literal"]["vuln"]["reason"])
+        self.assertEqual(rows["detection.decoy.literal"]["patched"]["status"], "refuted")
 
     def test_every_seeded_case_names_a_class_the_lab_can_seed(self):
         from lab.app import BUGS
@@ -1137,11 +2303,12 @@ class LabScenarioTest(unittest.TestCase):
         lab = LabServer(only="sqli").start()
         try:
             self.assertEqual(sorted(lab.lab.bugs), ["sqli"])
-            scope = make_scope(lab.base, lab.port)
             with tempfile.TemporaryDirectory() as tmp:
+                scope = make_scope(tmp, lab.port)
                 ctx = oracles.Ctx(scope, Evidence(tmp))
-                params = bench.cases(["sqli"])[0].resolved(lab.base)
-                _, v = oracles.get("http.diff").run(ctx, params, stability=1)
+                case = bench.cases(["sqli"])[0]
+                params = case.resolved(lab.base)
+                _, v = oracles.get(case.oracle).run(ctx, params, stability=1)
                 self.assertEqual(v.status, "proven", v.reason)
                 # IDOR is not seeded here, so the same probe that proves elsewhere must fail.
                 _, idor = oracles.get("idor.differential").run(

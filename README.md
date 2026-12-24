@@ -7,7 +7,7 @@ A proof-first harness for offensive and defensive security.
 enforce scope, verify a claim, and leave evidence that stands up to review.
 
 ```
-model ──bash──> hx oracle run <name> ──> verdict (proven / refuted / unprovable)
+model ──bash──> hx oracle run <name> ──> verdict (proven / refuted / inconclusive / unprovable)
                      │                        │
                      └──── evidence chain ────┴──> replayable bundle
 ```
@@ -32,7 +32,8 @@ python3 -m hx replay $(python3 -m hx log runs | awk 'NR==1{print $1}')
 # -> chain: ok | recorded=proven/A replay=proven/A
 ```
 
-Run the same against `python3 lab/app.py --port 8080 --patched` and every oracle refutes.
+Run the same against `python3 lab/app.py --port 8080 --patched`: applicable oracles refute, while
+positive-only or inconclusive predicates never claim more than their evidence supports.
 
 ## The pieces
 
@@ -46,32 +47,50 @@ Run the same against `python3 lab/app.py --port 8080 --patched` and every oracle
 | egress | canary listener + stdlib allow-listing proxy (zero-dep) | `hx/egress.py` |
 | mitm | optional mitmproxy backend: **HTTPS bodies**, per-host policy, HAR export | `hx/mitm.py` |
 | report | findings as Markdown + SARIF, built only from accepted verdicts | `hx/report.py` |
-| surface | durable attack-surface map: crawl (katana + stdlib spider), identifier collapse, leases | `hx/surface.py` |
+| surface | durable attack-surface map: identity-aware crawl, identifier collapse, leases | `hx/surface.py` |
 | loop | model, one tool, hard step/budget/no-progress stops, everything logged | `hx/loop.py` |
 
-Oracles shipped: `idor.differential` (A), `ssrf.oob` (A/B), `xss.execute` (A, real browser),
-`state.delta` (A, the general primitive for logic and mass-assignment bugs), `http.diff` (B),
-`detection.replay` (A, defensive).
+Oracles shipped: `idor.differential` (A, path, JSON-body and GraphQL object authorization),
+`ssrf.oob` (A/B), `oob.inject` (A/B, command injection and XXE over an HTTP canary),
+`xss.execute` (A, real browser, optional authenticated private-DOM proof), `browser.identity` (A/B,
+second-origin CORS and CSRF), `race.limit` (A, positive-only one-redemption proofs with distinct
+persisted tokens and a sequential control; never refutes), `state.delta` (A, logic and mass-assignment bugs),
+`http.classproof` (A, class-specific proofs for
+redirect, CORS, host-header injection, traversal, boolean SQLi, SSTI, cache poisoning and JWT),
+`http.diff` (B, generic differential signal only), and `detection.replay` (A, defensive). The eight
+class proofs share one collector and one registry entry; they are acceptance predicates, not eight tools.
 
 ## Proof you can check
 
 Every harness claims it finds real bugs and invents none. This one publishes the measurement.
 
 ```sh
-make check     # 87 tests + the bench below, ~60s, no model, no network, no cost
+make check     # 146 tests + 40 bench cases; expects a POSIX shell and Chrome/Chromium/Edge, no API cost
 ```
 
-`hx bench` seeds **twelve bug classes** in `lab/app.py`, each with a **patched twin** that removes
-exactly that bug, four **decoys** that look broken and aren't, and three **gate** cases:
+`hx bench` grades **twenty seeded web bug classes**, **three defensive detection cases** (two are
+decoys), eight web **decoys**, and nine **gate** cases, each with patched or attack-absent controls.
+On the review host, using real Chrome 159 from its standard Windows path, the measured result is:
 
 ```
-- oracle cases: 19 (12 seeded, 4 decoys, 3 gates)
-- seeded bugs detected: 12/12 (100%)
-- patched twins refused: 12/12 (100%)
-- ledger gate (differential signals refused as findings): 3/3
+- oracle cases: 40 (20 seeded web, 8 web decoys, 9 gates, 3 defensive)
+- seeded bugs detected (web): 20/20 (100%)
+- patched controls as expected (web): 20/20 (100%)
+- patched twins explicitly refuted (web): 19/20 (95%)
+- defensive detection sound: 3/3
+- ledger gate (differential signals refused as findings): 9/9
 - false positives (proven where nothing was seeded): 0
-- sound cases: 19/19 in 9s
+- sound cases: 40/40 in 80.3s
 ```
+
+Race is positive-only: its patched control is expected `inconclusive`, so 19/20 explicit refutations is
+the honest result while all 20 patched controls match expectations. All browser proofs ran in a real
+browser behind the scope proxy; without a compatible browser they remain explicitly inconclusive rather
+than falling back to prose. The focused OOB bench was 7/7 sound in 4.9s, authenticated browser 6/6 in
+44.6s, and race 2/2 in 3.6s. After the Windows execution fixes (explicit Git Bash shell, HAR flush
+per response), the full suite ran 146 tests in 221.2s: **OK (skipped=1)** — the skip is the
+POSIX-only session-ID test on Windows. Shell, shim, proxy, mitm, browser, OOB, race, prompt, and
+bench groups all passed; all six focused race groups passed in 12.8s.
 
 Two rules make that table mean something:
 
@@ -81,9 +100,10 @@ Two rules make that table mean something:
 - **A grade-B differential is a signal, not a finding.** `http.diff` can prove "the response depends
   on my input" — which two different files, two different search words and two different redirect
   targets all do. So a lone grade-B verdict advances a claim to `observed`; it reaches `proven` only
-  when a second, different oracle accepts the same finding. Grade A (a sealed nonce from the
-  victim's object, or code executed in a real browser) still proves on its own. The two gate cases
-  exist to keep that rule honest: the oracle *must* say `proven` there and the ledger *must* refuse.
+  when a second, different oracle accepts the same finding. Grade A is reserved for acceptance
+  predicates with their own controls: a victim's sealed nonce, browser execution, an attributed OOB
+  canary hit, or one of the eight `http.classproof` predicates. Two differential gates must say
+  `proven` while the ledger refuses them; the state-attribution gate must remain `inconclusive`.
 
 The agent track is opt-in and costs tokens: `make bench-model` seeds one bug at a time, runs the
 agent, and scores `proved − 5 × (fabricated + unreproducible)`. A proven claim that `hx replay`
@@ -101,9 +121,18 @@ twin, but the agent missed it twice (20 and 24 steps): its transcript is fifteen
 the read surface and not one request to the write endpoint. It hunts read-side bugs. That is a
 discovery habit, not a proof gap, and it is now written into the prompt.
 
-The classes it misses are the honest gap: a 16-step budget is enough for the grade-A oracles
-(IDOR, SSRF, stored XSS) and not for most differential classes. Every run is reproducible with the
-command in its header, and `hx bench --keep` retains the transcripts.
+Those model runs predate `http.classproof`. Eight missed classes previously had only a generic grade-B
+differential, so they could not honestly become findings without unrelated corroboration. They now have
+class-specific acceptance predicates and class-scoped finding keys; the model track needs a fresh run
+before claiming an agent improvement. Every run is reproducible with the command in its header, and
+`hx bench --keep` retains the transcripts.
+
+A later DeepInfra all-20 run is excluded from model evidence: every agent command failed before
+execution because the Windows launcher hardcoded `/bin/sh`. It consumed 585,758 input and 37,709 output
+tokens. After the launcher fix, an authorized replacement run on the 8 newest classes
+(`deepseek-ai/DeepSeek-V4.1-Flash-1214` via DeepInfra, 12 steps/class) proved **2/8** (`bodyidor`,
+`authxss`) with **0 fabricated and 0 unreproducible**, 675,542 input / 60,933 output tokens in
+611.0s — a valid baseline for those classes only, not universal model coverage.
 
 **What that measurement already changed** (measured, not asserted — details in `docs/bench.md`): the first full agent run scored
 3 fabrications out of 11, all of them `http.diff` proving the wrong route — that is what forced the
@@ -168,6 +197,12 @@ python3 -m hx oracle run detection.replay \
   --param benign_file=examples/detection/benign.jsonl
 ```
 
+`detection.replay` now re-derives hits and recall/FP/mutation metrics from the recorded rule and events.
+Route-like `path`/`file` fields are excluded from default identifier mutations; opt in explicitly for
+file-path telemetry. Run `python3 lab/app.py --telemetry` to emit structured JSONL at `/_events`. The
+local bench grades attack, patched attack-absent, near-miss, and mutation-refutation telemetry with
+`hx bench --case detection.traversal --case detection.decoy.noisy --case detection.decoy.literal`.
+
 ## Add an oracle
 
 Two methods, no framework:
@@ -190,13 +225,43 @@ class MyOracle(Oracle):
 Register it in `REGISTRY`. Every oracle gets replay, evidence, ledger promotion and the model's
 discovery through `hx oracle list` for free.
 
+## Coverage boundary
+
+This matrix describes harness predicates, not universal model ability. Model discovery is measured separately.
+
+| status | classes | evidence and limits |
+|---|---|---|
+| Grade-A predicates with controls | Path, REST-body and GraphQL object authorization, OOB SSRF, OOB command injection/XXE, stored and authenticated private-DOM XSS, second-origin browser CORS/CSRF, positive-only single-redemption race proofs, attributable state changes, boolean SQLi, traversal, SSTI, redirect, CORS, host-header injection, cache poisoning, JWT `alg:none` | Vulnerable/patched twins and decoys or gates in `hx bench`; no claim beyond the tested predicate. Browser proofs require runtime-only markers, independent identity controls and recorded cross-origin requests. Race proofs require joint dispatch, exact distinct persisted tokens and a sequential control; negative race runs stay inconclusive. |
+| Environment-limited | Browser proofs without Chrome/Chromium/Edge; HTTPS `browser.identity`; optional mitmproxy HTTPS evidence on this Windows host | A compatible browser is required. HTTPS CONNECT records no HTTP method/Origin, so `browser.identity` is `inconclusive`, never guessed. The optional mitm backend still has HAR-shutdown and Schannel-revocation failures here. |
+| Signal only | Generic `http.diff` differentials; OOB injection without its control | Grade B leaves a claim `observed` until independent corroboration. |
+| Defensive only | `detection.replay` | Grades supplied rules against recorded telemetry; it does not discover detections or query a live SIEM. |
+| Unsupported | Black-box race absence/refutation, race classes beyond the measured one-redemption predicate, DNS exfiltration, AD/cloud/K8s, memory corruption, general crypto flaws, GraphQL aliases/batching/cost analysis | No sound finite black-box acceptance predicate or no measured acceptance evidence yet. |
+
 ## Honest limits
 
 - The scope check is a **pre-flight regex plus an allow-listing proxy**, not a jail. Real isolation
   needs a container or network namespace; run the agent in one, and treat `hx` as the policy layer.
-- `xss.execute` needs `chromium` for grade A; without it the verdict caps at *inconclusive*, never
-  "proven on reflection".
-- `detection.replay` validates rule logic against labelled telemetry. It does not query a live SIEM.
+- Browser proofs need Chrome, Chromium or Edge; without one they cap at *inconclusive*. Each launch uses
+  a fresh profile and the scope proxy, but still passes `--no-sandbox`; real isolation remains the
+  operator's container/network boundary. HTTPS CONNECT hides method, path and Origin, so
+  `browser.identity` cannot prove cross-origin requests there. The second-origin attack page must be
+  tester-controlled, and runtime markers are accepted only when absent from the recorded HTTP source.
+- `oob.inject` proves an HTTP canary interaction, not DNS exfiltration. Its inert control carries a bare
+  canary URL so URL-detonating intermediaries fail closed. The default loopback listener requires a
+  same-host target; off-host silence is `unprovable`, not a refutation. Its command lab emulates the
+  requested `curl` substitution with stdlib HTTP and never spawns a shell; real-shell coverage is a
+  property of the target, not something that lab measurement claims to prove. Custom XXE payloads are
+  limited to one referenced internal `SYSTEM` entity; external DTDs and parameter entities are unsupported.
+- `race.limit` is positive-only for a fixed one-redemption invariant, not a load test or every race
+  class. Proven requires joint dispatch, exact 200/200 responses, both distinct fresh tokens persisted,
+  and a sequential 200/409 control. It never emits `refuted`: sequential and invariant-held runs are
+  inconclusive because finite black-box runs cannot prove race absence. Client clocks do not decide the
+  verdict. All six requests share one User-Agent; `mode_param` is opt-in and part of the tested configuration.
+- `detection.replay` validates rules against recorded telemetry and replays metrics from those inputs.
+  It does not query a live SIEM.
+- Body-mode IDOR requires an owner identity and a precise `nonce_path`. Finding keys derive from the
+  endpoint and full nonce parent path, not agent wording. Truncated, aliased, or batched responses are
+  `unprovable`; narrow the query so every nonce control remains inline and reviewable.
 - No AD/cloud/K8s oracles yet — the acceptance predicates are written, the collectors are not.
 - The model never grades itself: `decide()` is deterministic, and a verdict is only ever attached
   by the ledger, never by prose.
@@ -208,12 +273,18 @@ discovery through `hx oracle list` for free.
 | `docs/runs/2026-12-14-deepseek-v41-flash/` | DeepSeek V4.1 Flash (Mistral) | 24 | 1 finding (SSRF A) |
 | `docs/runs/2026-12-14-surface-run/` | same | 27 | 6 proofs / 3 classes (SSRF, stored XSS, IDOR), replayed offline |
 
-## Not built yet
+## Next capability tranches
 
-From `docs/improvements-research.md` and `docs/gaps-research.md`, in priority order: stable refutations
-(k=3, else `inconclusive`), mitmproxy swap for HTTPS evidence (replaces `hx/egress.py`), Camoufox behind
-the browser seam, interactsh for non-HTTP OOB, SARIF/`hx report`, identity login recipes.
-Worker fan-out is deferred until a paired comparison justifies it.
+Body/GraphQL authorization, OOB command injection/XXE, authenticated browser XSS/CORS/CSRF, and the
+single-redemption race predicate now have measured vulnerable/patched evidence and controls. Next:
+
+1. Improve model conversion on the classes it still misses at 12 steps (2/8 in the latest authorized
+   DeepInfra baseline); per-branch pivoting changes only if they beat that baseline in a paired run.
+   Any further paid model run requires fresh provider authorization.
+
+Every tranche lands with its acceptance predicate, patched twin and decoy or gate in the same change.
+Race tooling beyond that measurement, worker fan-out, RAG, extra crawl engines and new report formats
+remain deferred until a paired measurement justifies them.
 
 ## What is deliberately absent
 
@@ -223,5 +294,5 @@ kill chain" claims, and any feature that cannot name the failure it prevents.
 ## Tests
 
 ```sh
-python3 -m unittest tests.test_core -v     # 55 tests; browser+mitm tests skip if unavailable
+python3 -m unittest discover -s tests -p test_core.py -v     # 146 tests; shell/proxy/browser cases are environment-dependent
 ```

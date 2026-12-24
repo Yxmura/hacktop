@@ -6,9 +6,9 @@ PY ?= python3
 check: test bench
 
 test:
-	$(PY) -m unittest tests.test_core -v 2>&1 | tail -5
+	$(PY) -m unittest discover -s tests -p test_core.py -v
 
-# Grades the oracles against the seeded lab and both twins. ~10s, free.
+# Grades the oracles against the seeded lab and both twins. ~100s with a real browser, free.
 bench:
 	$(PY) -m hx bench --json docs/runs/bench/scorecard.json --markdown docs/runs/bench/scorecard.md
 

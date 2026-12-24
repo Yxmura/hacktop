@@ -17,6 +17,14 @@ from urllib.parse import urlsplit
 MAX_HEAD = 128 * 1024
 
 
+def _header(headers: list[bytes], name: bytes) -> str:
+    for line in headers:
+        key, _, value = line.partition(b":")
+        if key.strip().lower() == name:
+            return value.strip().decode("latin-1")
+    return ""
+
+
 class Canary:
     """Records every inbound request: path, headers, source. Never executes anything."""
 
@@ -116,7 +124,10 @@ class EgressProxy:
                     return _deny(sock, "not-an-absolute-uri", target)
 
                 decision = proxy.scope.resolve_url(target, method)
-                proxy.decisions.append({"ts": time.time(), **decision.as_event()})
+                proxy.decisions.append({
+                    "ts": time.time(), **decision.as_event(), "method": method,
+                    "origin": _header(headers, b"origin"), "referer": _header(headers, b"referer"),
+                })
                 if not decision.allow:
                     return _deny(sock, decision.rule, target)
 
@@ -170,7 +181,10 @@ class EgressProxy:
 
     def env(self) -> dict:
         url = f"http://{self.host}:{self.port}"
-        return {"HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url, "NO_PROXY": ""}
+        return {
+            "HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url,
+            "NO_PROXY": "", "no_proxy": "",
+        }
 
 
 def _deny(sock, rule: str, target: str) -> None:

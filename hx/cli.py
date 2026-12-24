@@ -108,7 +108,7 @@ def cmd_oracle(args) -> int:
     scope = _scope(args)
     evidence = _evidence(args)
     canary = None
-    if name == "ssrf.oob" or args.canary:
+    if name in ("ssrf.oob", "oob.inject") or args.canary:
         canary = Canary(port=args.canary_port).start()
     try:
         ctx = oracles.Ctx(scope, evidence, canary=canary, timeout=args.timeout)
@@ -145,11 +145,17 @@ def cmd_surface(args) -> int:
     # argparse fills `url` first, so `hx surface claim <key>` arrives as url
     key = args.key or args.url or ""
     if args.action == "add":
-        entry = surface.add(args.url, method=args.method, source="model", note=args.note or "")
+        entry = surface.add(args.url, method=args.method, source="model", note=args.note or "",
+                            identity=args.identity or "")
         print(json.dumps(entry.__dict__, indent=2) if entry else "could not add")
         return 0 if entry else 2
     if args.action == "crawl":
-        result = surface.crawl(args.url, _scope(args), depth=args.depth, limit=args.limit)
+        try:
+            result = surface.crawl(args.url, _scope(args), depth=args.depth, limit=args.limit,
+                                   identity=args.identity or "")
+        except ScopeError as e:
+            print(f"IDENTITY ERROR: {e}", file=sys.stderr)
+            return 2
         print(json.dumps(result, indent=2))
         return 0
     if args.action == "plan":
@@ -172,7 +178,8 @@ def cmd_surface(args) -> int:
         for e in rows:
             flag = "tested" if e.tested else "UNTESTED"
             fields = f"  fields={','.join(e.params)}" if e.params else ""
-            print(f"{e.method:6} {e.key:52} {flag:8} {e.source:11} {fields}")
+            ids = f"  identities={','.join(e.identities)}" if e.identities else ""
+            print(f"{e.method:6} {e.key:52} {flag:8} {e.source:11} {fields}{ids}")
         print(f"\n{len(rows)} entries")
         return 0
     if args.action == "claim":
@@ -425,7 +432,7 @@ def cmd_doctor(args) -> int:
         check("scope", True, f"signed, {len(s.targets)} target(s)")
     except ScopeError as e:
         check("scope", False, str(e))
-    check("browser", bool(shutil.which("chromium") or shutil.which("google-chrome")), "xss.execute falls back to markup grade B without it")
+    check("browser", bool(oracles.browser_executable()), "xss.execute falls back to markup grade B without it")
     check("key", os.path.exists(os.path.join(root, "key")), "evidence signature key")
     check("proxy", True, "--egress-proxy for HTTP attribution; --mitm for HTTPS bodies + HAR")
     from .mitm import available as mitm_ok
@@ -471,6 +478,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("key", nargs="?")
     s.add_argument("--method", default="GET")
     s.add_argument("--note")
+    s.add_argument("--identity", help="scope identity label used for crawl/add and recorded on entries")
     s.add_argument("--depth", type=int, default=2)
     s.add_argument("--limit", type=int, default=80)
     s.add_argument("--ttl", type=float, default=900.0)
