@@ -1193,6 +1193,17 @@ class OracleIntegrationTest(unittest.TestCase):
 
 
 class ExecTest(unittest.TestCase):
+    def test_shim_is_lf_only_with_forward_slashes(self):
+        from hx.exec import install_shim
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = install_shim(os.path.join(tmp, ".hx"))
+            with open(os.path.join(bindir, "hx"), "rb") as f:
+                raw = f.read()
+            self.assertTrue(raw.startswith(b"#!/bin/sh\n"), "shebang must be LF-only or shells reject it")
+            self.assertNotIn(b"\r", raw)
+            self.assertNotIn(b"\\", raw, "backslashes break shell quoting of the python path")
+
     def test_scope_denies_before_execution(self):
         with tempfile.TemporaryDirectory() as tmp:
             scope = make_scope(tmp, 9999)
@@ -1852,6 +1863,7 @@ class AcpTest(unittest.TestCase):
         from hx.acp import AcpServer
 
         tmp = tmp or tempfile.mkdtemp()
+        self._last_tmp = tmp
         if with_scope:
             root = os.path.join(tmp, ".hx")
             make_scope(root, 9999)
@@ -1972,6 +1984,30 @@ class AcpTest(unittest.TestCase):
                  if m.get("method") == "session/update"
                  and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
         self.assertTrue(any("Created signed scope for 127.0.0.1:18090" in t for t in texts))
+        self.assertTrue(any("Working in" in t and "hacktop-acp" in t.replace("\\", "/") for t in texts),
+                        "auto-scoped sessions work in a distinct temp dir per target")
+        self.assertFalse(os.path.exists(os.path.join(self._last_tmp, ".hx", "scope.json")),
+                         "client cwd stays clean; scope lives in the temp workdir")
+
+    def test_acp_auto_session_switches_workdir_on_new_target(self):
+        script = [Resp("a", [ToolCall("c1", "bash", {"cmd": "echo one"})], {"in": 1, "out": 1}),
+                  Resp("done1", [], {"in": 1, "out": 1}),
+                  Resp("b", [ToolCall("c2", "bash", {"cmd": "echo two"})], {"in": 1, "out": 1}),
+                  Resp("done2", [], {"in": 1, "out": 1})]
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "target: 127.0.0.1:18090 go"}]}},
+            {"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "now target: 127.0.0.1:18091"}]}},
+        ], script, with_scope=False)
+        by_id = {m.get("id"): m for m in msgs if "id" in m}
+        self.assertEqual(by_id[3]["result"], {"stopReason": "end_turn"})
+        self.assertEqual(by_id[4]["result"], {"stopReason": "end_turn"})
+        texts = [m["params"]["update"]["content"]["text"] for m in msgs
+                 if m.get("method") == "session/update"
+                 and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
+        self.assertTrue(any("Created signed scope for 127.0.0.1:18090" in t for t in texts))
+        self.assertTrue(any("Created signed scope for 127.0.0.1:18091" in t for t in texts))
 
     def test_acp_unknown_method_is_jsonrpc_error(self):
         msgs = self._run_acp([

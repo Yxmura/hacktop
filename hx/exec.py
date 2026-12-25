@@ -53,9 +53,12 @@ def install_shim(root: str = ".hx") -> str:
     bindir = os.path.join(root, "bin")
     os.makedirs(bindir, exist_ok=True)
     path = os.path.join(bindir, "hx")
-    with open(path, "w") as f:
-        pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        f.write(SHIM.format(py=sys.executable, pkg=pkg))
+    pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # LF only, forward slashes: CRLF breaks the shebang ("/bin/sh\r: bad interpreter")
+    # and backslashes break shell quoting, both seen when the shim ran under WSL/Git Bash.
+    content = SHIM.format(py=sys.executable.replace("\\", "/"), pkg=pkg.replace("\\", "/"))
+    with open(path, "w", newline="") as f:
+        f.write(content)
     os.chmod(path, 0o755)
     return bindir
 
