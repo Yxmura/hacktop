@@ -1952,6 +1952,27 @@ class AcpTest(unittest.TestCase):
         self.assertTrue(any("hx init" in t and "scope.json" in t for t in texts))
         self.assertTrue(any("cd " in t for t in texts), "refusal names the exact session directory")
 
+    def test_acp_prompt_target_autocreates_scope(self):
+        from hx.acp import AcpServer
+
+        self.assertEqual(AcpServer._prompt_target("target: 127.0.0.1:18090"), ("127.0.0.1", 18090))
+        self.assertEqual(AcpServer._prompt_target("assess https://example.com/path"), ("example.com", 443))
+        self.assertEqual(AcpServer._prompt_target("assess http://example.com:8080/x"), ("example.com", 8080))
+        self.assertIsNone(AcpServer._prompt_target("hello there"))
+        script = [Resp("checking", [ToolCall("c1", "bash", {"cmd": "echo hi"})], {"in": 1, "out": 1}),
+                  Resp("done", [], {"in": 1, "out": 1})]
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1",
+                        "prompt": [{"type": "text", "text": "target: 127.0.0.1:18090 assess it"}]}},
+        ], script, with_scope=False)
+        by_id = {m.get("id"): m for m in msgs if "id" in m}
+        self.assertEqual(by_id[3]["result"], {"stopReason": "end_turn"})
+        texts = [m["params"]["update"]["content"]["text"] for m in msgs
+                 if m.get("method") == "session/update"
+                 and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
+        self.assertTrue(any("Created signed scope for 127.0.0.1:18090" in t for t in texts))
+
     def test_acp_unknown_method_is_jsonrpc_error(self):
         msgs = self._run_acp([
             {"jsonrpc": "2.0", "id": 9, "method": "session/list", "params": {}},

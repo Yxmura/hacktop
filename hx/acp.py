@@ -25,7 +25,7 @@ from .evidence import Evidence
 from .ledger import Ledger
 from .loop import run_agent
 from .provider import build
-from .scope import Scope
+from .scope import Scope, default_scope_doc
 from .surface import Surface
 
 VERSION = "0.1.0"
@@ -201,6 +201,24 @@ class AcpServer:
             })
         return {}
 
+    @staticmethod
+    def _prompt_target(text: str) -> tuple[str, int] | None:
+        import re
+
+        m = re.search(r"https?://([A-Za-z0-9_.\-]+)(?::(\d{1,5}))?", text)
+        if m:
+            return m.group(1), int(m.group(2) or (443 if text[m.start():m.start() + 5] == "https" else 80))
+        m = re.search(r"target[:\s]+([A-Za-z0-9_.\-]+)(?::(\d{1,5}))?", text, re.I)
+        if m:
+            return m.group(1), int(m.group(2) or 80)
+        m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3}|localhost)(?::(\d{1,5}))?\b", text)
+        if m:
+            return m.group(1), int(m.group(2) or 80)
+        m = re.search(r"\b([A-Za-z0-9_\-]+(?:\.[A-Za-z0-9_\-]+)+\.(?:com|net|org|io|dev|app|local|test|internal))(?::(\d{1,5}))?\b", text)
+        if m:
+            return m.group(1), int(m.group(2) or 80)
+        return None
+
     def _prompt_text(self, params: dict) -> str:
         parts = []
         for block in params.get("prompt") or []:
@@ -228,13 +246,20 @@ class AcpServer:
         root = session["root"]
         scope_path = os.path.join(root, "scope.json")
         if not os.path.exists(scope_path):
-            self.message(
-                session_id,
-                f"No signed scope at {scope_path}. Hacktop will not run without one. "
-                f"Run this first, then send the prompt again:\ncd {session['cwd']}\nhx init --target <host:port>",
-                "noscope",
-            )
-            return {"stopReason": "refusal"}
+            target = self._prompt_target(text)
+            if target is None:
+                self.message(
+                    session_id,
+                    f"No signed scope at {scope_path}. Hacktop will not run without one. "
+                    f"Run this first, then send the prompt again: "
+                    f"cd {session['cwd']} && hx init --target HOST:PORT",
+                    "noscope",
+                )
+                return {"stopReason": "refusal"}
+            host, port = target
+            doc = default_scope_doc(host, port)
+            Scope(doc, scope_path).save(scope_path)
+            self.message(session_id, f"Created signed scope for {host}:{port} at {scope_path}.", "scope")
         try:
             provider = self.provider_factory()
         except Exception as e:  # noqa: BLE001
