@@ -63,6 +63,25 @@ def install_shim(root: str = ".hx") -> str:
     return bindir
 
 
+def _windows_shell() -> str | None:
+    """Prefer Git Bash over the WSL launcher.
+
+    On a stock Windows PATH, `bash` resolves to System32\\bash.exe (WSL), which
+    hangs under ACP/T3-spawned processes and speaks Linux paths. Git Bash is the
+    shell the shim and proxy exports are written for.
+    """
+    git = shutil.which("git")
+    if git:
+        cand = os.path.join(os.path.dirname(os.path.dirname(git)), "usr", "bin", "bash.exe")
+        if os.path.exists(cand):
+            return cand
+    for name in ("bash", "sh"):
+        found = shutil.which(name)
+        if found and os.path.basename(os.path.dirname(found)).lower() != "system32":
+            return found
+    return shutil.which("bash") or shutil.which("sh")
+
+
 def run_bash(
     cmd: str,
     *,
@@ -116,7 +135,7 @@ def run_bash(
     try:
         argv = ["/bin/sh", "-c", cmd]
         if os.name == "nt":
-            shell = shutil.which("bash") or shutil.which("sh")
+            shell = _windows_shell()
             if not shell:
                 raise FileNotFoundError("no POSIX shell found on PATH; install Git Bash or sh")
             exports = []
@@ -133,6 +152,7 @@ def run_bash(
             argv,
             cwd=cwd,
             env=env,
+            stdin=subprocess.DEVNULL,  # never inherit ACP/protocol stdin
             capture_output=True,
             text=True,
             timeout=timeout,

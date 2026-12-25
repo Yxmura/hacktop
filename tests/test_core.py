@@ -1204,6 +1204,15 @@ class ExecTest(unittest.TestCase):
             self.assertNotIn(b"\r", raw)
             self.assertNotIn(b"\\", raw, "backslashes break shell quoting of the python path")
 
+    @unittest.skipUnless(os.name == "nt" and os.path.exists(r"C:\Program Files\Git\usr\bin\bash.exe"),
+                         "needs Git for Windows")
+    def test_windows_shell_prefers_git_bash_over_wsl(self):
+        from hx.exec import _windows_shell
+
+        shell = _windows_shell()
+        self.assertIsNotNone(shell)
+        self.assertTrue(shell.replace("\\", "/").lower().endswith("git/usr/bin/bash.exe"), shell)
+
     def test_scope_denies_before_execution(self):
         with tempfile.TemporaryDirectory() as tmp:
             scope = make_scope(tmp, 9999)
@@ -1873,6 +1882,7 @@ class AcpTest(unittest.TestCase):
         text_in.seek(0)
         out = io.StringIO()
         stub = StubProvider(script)
+        self._last_stub = stub
         server = AcpServer(in_stream=text_in, out_stream=out, provider_factory=lambda: stub)
         self.assertEqual(server.serve(), 0)
         return [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
@@ -1940,6 +1950,9 @@ class AcpTest(unittest.TestCase):
         self.assertTrue(any(u["sessionUpdate"] == "user_message_chunk" and u["content"]["text"] == "first task"
                             for u in replayed))
         self.assertTrue(any("checking" in u["content"]["text"] for u in replayed))
+        second_user = self._last_stub.calls[0][0]["content"]
+        self.assertIn("Previous thread history:", second_user)
+        self.assertIn("first task", second_user, "resumed model sees prior turns, not just the UI replay")
 
     def test_acp_print_t3_config_lists_command_rows(self):
         from hx.acp import print_t3_config

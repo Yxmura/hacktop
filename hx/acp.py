@@ -14,10 +14,13 @@ and ignored.
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import queue
+import re
 import sys
+import tempfile
 import threading
 
 from .config import configured_steps
@@ -159,9 +162,15 @@ class AcpServer:
             cwd = os.path.abspath(cwd)
         self.counter += 1
         session_id = f"hx-{self.counter}"
-        self.sessions[session_id] = {"cwd": cwd, "root": os.path.join(cwd, ".hx")}
+        self.sessions[session_id] = {"cwd": cwd, "root": os.path.join(cwd, ".hx"), "target": None, "auto": False}
         self.cancel_event(session_id)
         return {"sessionId": session_id}
+
+    @staticmethod
+    def _target_workdir(host: str, port: int) -> tuple[str, str]:
+        safe = re.sub(r"[^A-Za-z0-9_.\-]+", "-", host)
+        work = os.path.join(tempfile.gettempdir(), "hacktop-acp", f"{safe}-{port}")
+        return work, os.path.join(work, ".hx")
 
     @staticmethod
     def _history_path(root: str) -> str:
@@ -185,13 +194,42 @@ class AcpServer:
             return []
         return [r for r in rows if r.get("session_id") == session_id and r.get("text")]
 
+    def _find_root(self, cwd: str, session_id: str) -> tuple[str, str]:
+        candidates = [os.path.join(cwd, ".hx")]
+        candidates += sorted(glob.glob(os.path.join(tempfile.gettempdir(), "hacktop-acp", "*", ".hx")))
+        for root in candidates:
+            if self._history(root, session_id):
+                return root, os.path.dirname(root)
+        return candidates[0], cwd
+
+    def _history_context(self, root: str, session_id: str) -> str:
+        """Trimmed prior turns for the model. T3 wraps every prompt in a large
+        instruction block; keep only the <user_request> core, capped."""
+        parts = []
+        for row in self._history(root, session_id):
+            body = row["text"]
+            start, end = body.find("<user_request>"), body.find("</user_request>")
+            if start != -1 and end > start:
+                body = body[start + len("<user_request>"):end].strip()
+            body = body.replace("[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]", "").strip()
+            parts.append(f"[{row.get('role')}] {body[:1500]}")
+        joined = "\n".join(parts)
+        return joined[-12000:] if len(joined) > 12000 else joined
+
     def _session_load(self, params: dict) -> dict:
         session_id = params.get("sessionId") or ""
         cwd = params.get("cwd") or os.getcwd()
         if not os.path.isabs(cwd):
             cwd = os.path.abspath(cwd)
-        root = os.path.join(cwd, ".hx")
-        self.sessions[session_id] = {"cwd": cwd, "root": root}
+        root, work_cwd = self._find_root(cwd, session_id)
+        session = {"cwd": work_cwd, "root": root, "target": None, "auto": work_cwd != cwd}
+        if session["auto"]:
+            try:
+                first = Scope.load(os.path.join(root, "scope.json")).targets[0]
+                session["target"] = (first.get("host"), int(first.get("port") or 80))
+            except Exception:  # noqa: BLE001 - history replay must not fail on a bad scope
+                pass
+        self.sessions[session_id] = session
         self.cancel_event(session_id)
         for i, row in enumerate(self._history(root, session_id)):
             kind = "user_message_chunk" if row.get("role") == "user" else "agent_message_chunk"
@@ -245,9 +283,10 @@ class AcpServer:
             return {"stopReason": "end_turn"}
         root = session["root"]
         scope_path = os.path.join(root, "scope.json")
-        if not os.path.exists(scope_path):
-            target = self._prompt_target(text)
-            if target is None:
+        parsed_target = self._prompt_target(text)
+        switching = bool(session.get("auto") and parsed_target and session.get("target") != parsed_target)
+        if switching or not os.path.exists(scope_path):
+            if parsed_target is None:
                 self.message(
                     session_id,
                     f"No signed scope at {scope_path}. Hacktop will not run without one. "
@@ -256,10 +295,14 @@ class AcpServer:
                     "noscope",
                 )
                 return {"stopReason": "refusal"}
-            host, port = target
+            host, port = parsed_target
+            work, root = self._target_workdir(host, port)
+            scope_path = os.path.join(root, "scope.json")
             doc = default_scope_doc(host, port)
             Scope(doc, scope_path).save(scope_path)
-            self.message(session_id, f"Created signed scope for {host}:{port} at {scope_path}.", "scope")
+            session.update(cwd=work, root=root, target=parsed_target, auto=True)
+            self.message(session_id, f"Created signed scope for {host}:{port} at {scope_path}. "
+                                     f"Working in {work}.", "scope")
         try:
             provider = self.provider_factory()
         except Exception as e:  # noqa: BLE001
@@ -268,7 +311,10 @@ class AcpServer:
 
         cancel = self.cancel_event(session_id)
         agent_texts: list[str] = []
+        history_context = self._history_context(root, session_id)
         self._record(root, session_id, "user", text)
+        if history_context:
+            text = f"Previous thread history:\n{history_context}\n---\nCurrent request:\n{text}"
 
         def on_step(step, resp) -> None:
             if cancel.is_set():
