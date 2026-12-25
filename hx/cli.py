@@ -590,14 +590,20 @@ def cmd_canary(args) -> int:
 
 
 def cmd_acp(args) -> int:
+    from . import cvss
     from .acp import print_t3_config, serve
 
+    try:
+        cvss_version = cvss.normalize_version(args.cvss)
+    except ValueError as e:
+        print(f"acp: {e}", file=sys.stderr)
+        return 2
     if getattr(args, "print_t3_config", False):
-        print_t3_config(args.provider or "", args.model or "")
+        print_t3_config(args.provider or "", args.model or "", cvss_version)
         return 0
     return serve(provider_name=args.provider, model=args.model or "",
                  max_steps=args.max_steps, max_minutes=args.max_minutes,
-                 stall_steps=args.stall_steps)
+                 stall_steps=args.stall_steps, cvss_version=cvss_version)
 
 
 def cmd_run(args) -> int:
@@ -654,7 +660,11 @@ def cmd_run(args) -> int:
 def cmd_report(args) -> int:
     from . import report as report_mod
 
-    out = report_mod.write(_root(args), args.out, args.run)
+    try:
+        out = report_mod.write(_root(args), args.out, args.run, cvss_version=args.cvss)
+    except ValueError as e:
+        print(f"report: {e}", file=sys.stderr)
+        return 2
     print(json.dumps(out, indent=2))
     return 0
 
@@ -884,6 +894,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-minutes", type=float, default=30.0)
     s.add_argument("--stall-steps", type=int, default=None,
                    help="quiet steps before no_progress (default: same as the step cap; 0 disables)")
+    s.add_argument("--cvss", default="4.0", help="CVSS base score version for end-of-thread reports: 4.0 (default) or 3.1")
     s.add_argument("--print-t3-config", action="store_true",
                    help="print the exact T3 Code Local ACP fields and exit")
     s.set_defaults(func=cmd_acp)
@@ -908,6 +919,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("report", help="findings as Markdown + SARIF")
     s.add_argument("--out", default="report")
     s.add_argument("--run")
+    s.add_argument("--cvss", default="4.0", help="CVSS base score version: 4.0 (default) or 3.1")
     s.set_defaults(func=cmd_report)
 
     s = sub.add_parser("bundle", help="export a verifiable evidence bundle")

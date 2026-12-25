@@ -37,7 +37,7 @@ classes detected, 20/20 patched controls as expected, 19/20 patched twins explic
 defensive rows sound, 9/9 gates held, and zero false positives. Race is positive-only, so its patched
 control is expected `inconclusive` rather than refuted. Focused tranches were OOB 7/7 in 4.9s,
 authenticated browser 6/6 in 44.6s, and race 2/2 in 3.6s. After the Windows execution fixes, the
-full suite ran 188 tests in 320.6s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
+full suite ran 197 tests in 320.3s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
 on Windows. All six focused race groups passed in 12.8s, and the twin proof passed five additional
 consecutive runs.
 
@@ -251,6 +251,53 @@ least once. Earlier runs at the same 20-step setting rotated between 2/8, 3/8 an
 same harness generation; single-run variance is high. This measures conversion headroom, not
 oracle soundness (the free oracle bench above is 40/40), and it claims nothing beyond those
 eight classes.
+
+## End-of-run report and CVSS
+
+ACP sends a report when a turn completes, and `/report` reprints the thread report on demand.
+Each proven finding shows its claim, finding key, verdict and reason, evidence artifact ids, a
+text PoC rendered from the recorded request and control evidence, and a CVSS base score with its
+vector and rationale. Nothing is reported unless the ledger holds a proven claim. The report
+never invents requests or results: missing evidence falls back to artifact references or an
+explicit note.
+
+CVSS is computed locally by `hx/cvss.py` with no runtime dependency. CVSS 3.1 uses the FIRST
+base formula. CVSS 4.0 uses the FIRST macrovector lookup and interpolation tables (BSD-2-Clause,
+Copyright FIRST.ORG, Inc., Red Hat, and contributors). Only base metrics are scored. Temporal
+and environmental metrics are not assessed, and an unmapped finding profile is reported as not
+scored rather than guessed.
+
+Default version is CVSS 4.0. Switch a thread with `/cvss 3.1` or `/cvss 4.0`, set the ACP
+default with `hx acp --cvss 3.1`, or write files with `hx report --cvss 3.1`. The chosen version
+appears in the Markdown, SARIF properties, and ACP report.
+
+Metric profiles are fixed per demonstrated finding class. The basis is the proof the oracle
+requires, not the target's business context:
+
+| Profile | CVSS 4.0 | CVSS 3.1 | Demonstrated basis |
+|---|---|---|---|
+| `idor` | 7.1 High | 6.5 Medium | cross-identity read of a sealed nonce |
+| `ssrf` | 6.9 Medium | 5.8 Medium | target-side fetch of an internal canary |
+| `oob_cmd` | 9.3 Critical | 9.8 Critical | command execution shown by a fresh callback |
+| `oob_xxe` | 6.9 Medium | 5.8 Medium | external entity resolution shown by a callback |
+| `xss` | 5.3 Medium | 6.1 Medium | script execution in a browser |
+| `authxss` | 5.1 Medium | 5.4 Medium | script execution in a private authenticated DOM |
+| `browser_cors` | 7.1 High | 7.4 High | credentialed cross-origin read of private data |
+| `cors` | 7.1 High | 7.4 High | two origins get reflected ACAO with credentials and marker |
+| `browser_csrf` | 7.1 High | 6.5 Medium | cross-origin authenticated state change |
+| `race` | 6.3 Medium | 3.7 Low | double redemption of a one-use resource |
+| `redirect` | 5.3 Medium | 4.3 Medium | attacker-controlled redirect destination |
+| `host` | 5.3 Medium | 5.4 Medium | injected Host controls a reset link |
+| `traversal` | 8.7 High | 7.5 High | outside-root file read with a sealed marker |
+| `sqli` | 6.9 Medium | 5.3 Medium | boolean predicate inference |
+| `ssti` | 6.9 Medium | 6.5 Medium | server-side template expression evaluation |
+| `cache` | 6.9 Medium | 5.8 Medium | poisoned response served to later clients |
+| `jwt` | 8.7 High | 7.5 High | unsigned token reaches a protected marker |
+| `state` | 7.1 High | 6.5 Medium | smuggled field changes protected state |
+
+Each finding prints the vector and a profile-specific rationale. The report states that the
+score covers demonstrated impact only and that temporal and environmental metrics were not
+assessed.
 
 ## Model-drafted scope
 

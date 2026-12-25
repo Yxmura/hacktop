@@ -2459,8 +2459,93 @@ class AcpTest(unittest.TestCase):
         ], [])
         self.assertEqual(msgs[0]["error"]["code"], -32601)
 
+    def test_acp_cvss_command_and_report_do_not_call_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _report_fixture(tmp)
+            prompts = [
+                (3, "/cvss"),
+                (4, "/cvss 3.1"),
+                (5, "/report"),
+                (6, "/cvss 4.0"),
+                (7, "/report"),
+                (8, "/cvss 9"),
+            ]
+            msgs = self._run_acp(
+                self._handshake() + [
+                    {"jsonrpc": "2.0", "id": req_id, "method": "session/prompt",
+                     "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": text}]}}
+                    for req_id, text in prompts
+                ],
+                [], with_scope=False, tmp=tmp,
+            )
+            self.assertEqual(self._last_stub.calls, [], "slash commands must not invoke the model")
+            by_id = {m.get("id"): m for m in msgs if "id" in m}
+            for req_id, _ in prompts:
+                self.assertEqual(by_id[req_id]["result"], {"stopReason": "end_turn"})
+            updates = [m["params"]["update"] for m in msgs if m.get("method") == "session/update"]
+            texts = [u["content"]["text"] for u in updates
+                     if u["sessionUpdate"] == "agent_message_chunk"]
+            self.assertTrue(any("CVSS version for this thread: 4.0" in t for t in texts))
+            self.assertTrue(any("CVSS version set to 3.1" in t for t in texts))
+            self.assertTrue(any("CVSS error:" in t for t in texts))
+            reports = [t for t in texts if t.startswith("## Proven findings")]
+            self.assertEqual(len(reports), 2)
+            report3 = next(t for t in reports if "(CVSS 3.1)" in t)
+            report4 = next(t for t in reports if "(CVSS 4.0)" in t)
+            self.assertIn("CVSS 3.1: **6.5 Medium**", report3)
+            self.assertIn("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", report3)
+            self.assertIn("#### PoC (text)", report3)
+            self.assertIn("sealed-bob", report3)
+            self.assertIn("CVSS 4.0: **7.1 High**", report4)
+            self.assertIn("CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N", report4)
+
+    def test_acp_end_of_run_emits_findings_report_with_cvss(self):
+        script = [Resp("done", [], {"in": 1, "out": 1})]
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "go"}]}},
+        ], script)
+        texts = [m["params"]["update"]["content"]["text"] for m in msgs
+                 if m.get("method") == "session/update"
+                 and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
+        final = next(t for t in texts if "stop=" in t and "Proven findings" in t)
+        self.assertIn("## Proven findings (CVSS 4.0)", final)
+        self.assertIn("No proven findings in this run.", final)
+
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "go"}]}},
+        ], [Resp("done", [], {"in": 1, "out": 1})], cvss_version="3.1")
+        texts = [m["params"]["update"]["content"]["text"] for m in msgs
+                 if m.get("method") == "session/update"
+                 and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
+        final = next(t for t in texts if "stop=" in t and "Proven findings" in t)
+        self.assertIn("## Proven findings (CVSS 3.1)", final)
+
 
 class CliTest(unittest.TestCase):
+    def test_report_and_acp_cvss_flags_and_clean_errors(self):
+        from hx.cli import build_parser, main
+
+        parser = build_parser()
+        self.assertEqual(parser.parse_args(["report"]).cvss, "4.0")
+        self.assertEqual(parser.parse_args(["report", "--cvss", "3.1"]).cvss, "3.1")
+        self.assertEqual(parser.parse_args(["acp"]).cvss, "4.0")
+        self.assertEqual(parser.parse_args(["acp", "--cvss", "3.1"]).cvss, "3.1")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, ".hx")
+            make_scope(root, 9999)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = main(["--root", root, "report", "--cvss", "9"])
+            self.assertEqual(code, 2)
+            self.assertIn("CVSS version", err.getvalue())
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = main(["acp", "--cvss", "9", "--print-t3-config"])
+            self.assertEqual(code, 2)
+            self.assertIn("CVSS version", err.getvalue())
+
     def test_max_steps_is_configurable(self):
         from hx.cli import _max_steps, build_parser
 
@@ -3494,8 +3579,8 @@ if __name__ == "__main__":
 # --------------------------------------------------------------- report, wire format, CLI I/O
 
 
-def _verdict(oracle, status, grade, reason, key, artifacts=()):
-    return {
+def _verdict(oracle, status, grade, reason, key, artifacts=(), evidence=None):
+    verdict = {
         "oracle": oracle,
         "status": status,
         "grade": grade,
@@ -3503,6 +3588,9 @@ def _verdict(oracle, status, grade, reason, key, artifacts=()):
         "finding_key": key,
         "artifacts": list(artifacts),
     }
+    if evidence is not None:
+        verdict["evidence"] = evidence
+    return verdict
 
 
 def _report_fixture(tmp):
@@ -3530,7 +3618,24 @@ def _report_fixture(tmp):
     led = Ledger(os.path.join(root, "ledger.jsonl"))
     key = "idor|127.0.0.1:9|/users/{id}"
     first = led.assert_claim("A's token reads B's object", "tenant isolation broken", run="run_2026")
-    led.attach(first["id"], _verdict("idor.differential", "proven", "A", "B's sealed nonce reached A", key, ["art_abc"]))
+    evidence = {
+        "params": {"body_other": None},
+        "exchanges": {
+            "a_other": {
+                "method": "GET", "url": "http://127.0.0.1:9/users/2",
+                "request_headers": {"Cookie": "sid=alice"}, "status": 200,
+                "headers": {"content-type": "application/json"},
+                "body": '{"nonce": "sealed-bob"}',
+            },
+            "a_missing": {
+                "method": "GET", "url": "http://127.0.0.1:9/users/2-hxmissing",
+                "request_headers": {"Cookie": "sid=alice"}, "status": 404,
+                "headers": {}, "body": "",
+            },
+        },
+    }
+    led.attach(first["id"], _verdict("idor.differential", "proven", "A", "B's sealed nonce reached A",
+                                     key, ["art_abc"], evidence=evidence))
     dup = led.assert_claim("A's token reads B's object", "same bug on the list route", run="run_2026")
     led.attach(dup["id"], _verdict("http.diff", "proven", "B", "response shape differs", key))
     led.attach(dup["id"], _verdict("xss.execute", "proven", "B", "markup differs too, no browser", key))
@@ -3540,6 +3645,44 @@ def _report_fixture(tmp):
     led.attach(unk["id"], _verdict("xss.execute", "unprovable", "C", "browser unavailable", "xss|C|y"))
     led.assert_claim("still thinking", "observed only")
     return root, report
+
+
+class CvssTest(unittest.TestCase):
+    def test_reference_vectors_match_first_scores(self):
+        from hx import cvss
+
+        cases = {
+            "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N": (7.1, "High"),
+            "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N": (9.3, "Critical"),
+            "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:L/SI:N/SA:N": (6.9, "Medium"),
+            "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N": (6.5, "Medium"),
+            "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H": (9.8, "Critical"),
+        }
+        for vector, expected in cases.items():
+            result = cvss.score(vector)
+            self.assertEqual((result["score"], result["severity"]), expected, vector)
+
+    def test_normalization_rejects_unknown_versions_and_metrics(self):
+        from hx import cvss
+
+        self.assertEqual(cvss.normalize_version(None), "4.0")
+        self.assertEqual(cvss.normalize_version("v4"), "4.0")
+        self.assertEqual(cvss.normalize_version("CVSS:3.1"), "3.1")
+        with self.assertRaises(ValueError):
+            cvss.normalize_version("9.9")
+        with self.assertRaises(ValueError):
+            cvss.score("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N/E:P")
+        with self.assertRaises(ValueError):
+            cvss.score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N/RL:O")
+
+    def test_every_report_mapping_scores_in_both_versions(self):
+        from hx import cvss, report
+
+        for profile, mapping in report.FINDING_CVSS.items():
+            for version in ("4.0", "3.1"):
+                result = cvss.score(mapping[version])
+                self.assertEqual(result["version"], version, profile)
+                self.assertTrue(result["vector"].startswith(f"CVSS:{version}/"), profile)
 
 
 class ReportTest(unittest.TestCase):
@@ -3594,10 +3737,166 @@ class ReportTest(unittest.TestCase):
             root, report = _report_fixture(tmp)
             out = report.write(root, os.path.join(tmp, "report"))
             self.assertEqual(out["findings"], 1)
+            self.assertEqual(out["cvss"], "4.0")
             with open(out["markdown"]) as f:
                 self.assertIn("WSTG-ATHZ-04", f.read())
             with open(out["sarif"]) as f:
-                self.assertEqual(json.load(f)["runs"][0]["results"][0]["level"], "error")
+                result = json.load(f)["runs"][0]["results"][0]
+                self.assertEqual(result["level"], "error")
+                self.assertEqual(result["properties"]["cvssVersion"], "4.0")
+                self.assertEqual(result["properties"]["cvssScore"], 7.1)
+                self.assertEqual(result["properties"]["cvssSeverity"], "High")
+            out3 = report.write(root, os.path.join(tmp, "report31"), cvss_version="3.1")
+            self.assertEqual(out3["cvss"], "3.1")
+            with open(out3["markdown"]) as f:
+                self.assertIn("CVSS 3.1: **6.5 Medium**", f.read())
+            with open(out3["sarif"]) as f:
+                props = json.load(f)["runs"][0]["results"][0]["properties"]
+                self.assertEqual(props["cvssVersion"], "3.1")
+                self.assertEqual(props["cvssScore"], 6.5)
+
+    def test_markdown_has_poc_and_switches_cvss_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, report = _report_fixture(tmp)
+            bundle = report.collect(root)
+            md4 = report.markdown(bundle)
+            self.assertIn("CVSS: 4.0 base scores", md4)
+            self.assertIn("CVSS 4.0: **7.1 High**", md4)
+            self.assertIn("CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N", md4)
+            self.assertIn("Base score from demonstrated impact only", md4)
+            self.assertIn("#### PoC (text)", md4)
+            self.assertIn("GET http://127.0.0.1:9/users/2", md4)
+            self.assertIn("Cookie: sid=alice", md4)
+            self.assertIn("sealed-bob", md4)
+            self.assertIn("Missing-object control", md4)
+            self.assertIn("HTTP 404", md4)
+            md3 = report.markdown(bundle, "3.1")
+            self.assertIn("CVSS: 3.1 base scores", md3)
+            self.assertIn("CVSS 3.1: **6.5 Medium**", md3)
+            self.assertIn("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", md3)
+            self.assertNotIn("CVSS:4.0/", md3)
+
+    def test_acp_report_filters_run_and_summarizes_cvss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, report = _report_fixture(tmp)
+            text = report.acp_report(root, run="run_2026")
+            self.assertIn("## Proven findings (CVSS 4.0)", text)
+            self.assertIn("| Score | Severity | Finding |", text)
+            self.assertIn("| 7.1 | High | A's token reads B's object |", text)
+            self.assertIn("#### PoC (text)", text)
+            self.assertIn("sealed-bob", text)
+            self.assertIn("Evidence replay: `hx replay run_2026`", text)
+            other = report.acp_report(root, run="run_other")
+            self.assertIn("No proven findings in this run.", other)
+            text31 = report.acp_report(root, run="run_2026", cvss_version="3.1")
+            self.assertIn("CVSS 3.1: **6.5 Medium**", text31)
+            self.assertIn("| 6.5 | Medium |", text31)
+
+    def test_poc_text_covers_browser_state_race_xss_and_classproof_evidence(self):
+        from hx import report
+
+        def claim(key, oracle, evidence):
+            return {
+                "id": "clm_x", "subject": "finding",
+                "verdicts": [_verdict(oracle, "proven", "A", "reason", key, evidence=evidence)],
+            }
+
+        csrf = claim("browser|127.0.0.1:9|/account/email#csrf", "browser.identity", {
+            "kind": "csrf", "target_url": "http://127.0.0.1:9/account/email",
+            "login_url": "http://127.0.0.1:9/login?as=bob&next=attack",
+            "attack_url": "http://127.0.0.2:9/attack?kind=csrf",
+            "value_path": "email",
+            "authenticated_http": {"method": "GET", "url": "http://127.0.0.1:9/account/state",
+                                   "status": 200, "body": '{"email": "bob@lab.invalid"}'},
+            "after": {"method": "GET", "url": "http://127.0.0.1:9/account/state",
+                      "status": 200, "body": '{"email": "attacker-123@lab.invalid"}'},
+            "control_attack_http": {"method": "GET", "url": "http://127.0.0.2:9/attack",
+                                    "status": 200, "body": "control"},
+        })
+        text = report.poc_text(csrf)
+        self.assertIn("Kind: csrf", text)
+        self.assertIn("State field: email", text)
+        self.assertIn("attacker-123@lab.invalid", text)
+        self.assertIn("Post-write read", text)
+
+        state = claim("state|127.0.0.1:9|/profile|role", "state.delta", {
+            "field": "role", "body": {"role": "hx-admin"},
+            "a": {"act": {"method": "POST", "url": "http://127.0.0.1:9/profile", "status": 200},
+                  "before": "user", "after": "hx-admin"},
+            "c": {"act": {"method": "POST", "url": "http://127.0.0.1:9/profile", "status": 200},
+                  "before": "user", "after": "user"},
+        })
+        text = report.poc_text(state)
+        self.assertIn("Smuggled field: role", text)
+        self.assertIn("Attack write", text)
+        self.assertIn("Control write (field omitted)", text)
+
+        race = claim("race|127.0.0.1:9|/coupons/{id}", "race.limit", {
+            "mode": "concurrent", "mode_param": "mode",
+            "attack": {"url": "http://127.0.0.1:9/coupons/x/redeem", "tokens": ["a", "b"],
+                       "responses": [{"status": 200}, {"status": 200}],
+                       "after": {"method": "GET", "url": "http://127.0.0.1:9/coupons/x",
+                                 "status": 200, "body": '{"count": 2}'}},
+            "control": {"url": "http://127.0.0.1:9/coupons/y/redeem", "tokens": ["c", "d"],
+                        "responses": [{"status": 200}, {"status": 409}],
+                        "after": {"method": "GET", "url": "http://127.0.0.1:9/coupons/y",
+                                  "status": 200, "body": '{"count": 1}'}},
+        })
+        text = report.poc_text(race)
+        self.assertIn("Concurrent attack: POST http://127.0.0.1:9/coupons/x/redeem", text)
+        self.assertIn("HTTP [200, 200]", text)
+        self.assertIn("Sequential control", text)
+
+        xss = claim("xss|127.0.0.1:9|/notes", "xss.execute", {
+            "payload": "<script>document.documentElement.dataset.hx='n'</script>",
+            "nonce": "n", "login_url": "http://127.0.0.1:9/login?as=bob&next={next}",
+            "submit": {"method": "POST", "url": "http://127.0.0.1:9/notes", "status": 200},
+            "page": {"method": "GET", "url": "http://127.0.0.1:9/notes", "status": 200,
+                     "body": "<html>note</html>"},
+            "dom": "<html data-hx=\"n\">",
+            "anonymous_page": {"method": "GET", "url": "http://127.0.0.1:9/notes", "status": 403},
+        })
+        text = report.poc_text(xss)
+        self.assertIn("Payload: <script>", text)
+        self.assertIn("Login URL:", text)
+        self.assertIn("Runtime DOM: data-hx='n'", text)
+        self.assertIn("Anonymous control", text)
+
+        classic_cors = claim("cors|127.0.0.1:9|/api", "http.classproof", {
+            "kind": "cors", "values": {"marker": "m"},
+            "test": [{"method": "GET", "url": "http://127.0.0.1:9/api",
+                      "request_headers": {"Origin": "http://127.0.0.2:9"}, "status": 200,
+                      "headers": {"access-control-allow-origin": "http://127.0.0.2:9",
+                                  "access-control-allow-credentials": "true"},
+                      "body": '{"nonce": "m"}'}],
+            "control": [{"method": "GET", "url": "http://127.0.0.1:9/api",
+                         "request_headers": {"Origin": "http://127.0.0.3:9"}, "status": 200,
+                         "headers": {"access-control-allow-origin": "http://127.0.0.3:9",
+                                     "access-control-allow-credentials": "true"},
+                         "body": '{"nonce": "m"}'}],
+        })
+        self.assertEqual(report.finding_profile(classic_cors), "cors")
+        self.assertEqual(report.cvss_for_claim(classic_cors)["severity"], "High")
+        text = report.poc_text(classic_cors)
+        self.assertIn("Class: cors", text)
+        self.assertIn("Origin: http://127.0.0.2:9", text)
+        self.assertIn("Access-Control-Allow-Origin: http://127.0.0.2:9", text)
+        self.assertIn("Access-Control-Allow-Credentials: true", text)
+
+        traversal = claim("traversal|127.0.0.1:9|/files", "http.classproof", {
+            "kind": "traversal", "values": {"value": "../secret.txt", "marker": "m"},
+            "test": [{"method": "GET", "url": "http://127.0.0.1:9/files?name=../secret.txt",
+                      "status": 200, "body": "m"}],
+            "control": [{"method": "GET", "url": "http://127.0.0.1:9/files?name=../missing",
+                         "status": 404, "body": ""}],
+            "baseline": [{"method": "GET", "url": "http://127.0.0.1:9/files?name=readme.txt",
+                          "status": 200, "body": "readme"}],
+        })
+        text = report.poc_text(traversal)
+        self.assertIn("Class: traversal", text)
+        self.assertIn("Test arm", text)
+        self.assertIn("Control arm", text)
+        self.assertIn("Baseline arm", text)
 
 
 class _Wire(http.server.BaseHTTPRequestHandler):

@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 
+from . import cvss
 from .config import configured_steps
 from .evidence import Evidence
 from .ledger import Ledger
@@ -68,13 +69,14 @@ class _Cancelled(Exception):
 class AcpServer:
     def __init__(self, in_stream=None, out_stream=None, provider_factory=None,
                  max_steps: int | None = None, max_minutes: float = 30.0,
-                 stall_steps: int | None = None):
+                 stall_steps: int | None = None, cvss_version: str = "4.0"):
         self.in_stream = in_stream or sys.stdin
         self.out_stream = out_stream or sys.stdout
         self.provider_factory = provider_factory or (lambda: build())
         self.max_steps = max_steps
         self.max_minutes = max_minutes
         self.stall_steps = stall_steps
+        self.cvss_version = cvss.normalize_version(cvss_version)
         self.sessions: dict[str, dict] = {}
         self.cancel_events: dict[str, threading.Event] = {}
         self.out_lock = threading.Lock()
@@ -191,7 +193,10 @@ class AcpServer:
             cwd = os.path.abspath(cwd)
         self.counter += 1
         session_id = f"hx-{self.counter}"
-        self.sessions[session_id] = {"cwd": cwd, "root": os.path.join(cwd, ".hx"), "target": None, "auto": False}
+        self.sessions[session_id] = {
+            "cwd": cwd, "root": os.path.join(cwd, ".hx"), "target": None, "auto": False,
+            "cvss_version": self.cvss_version,
+        }
         self.cancel_event(session_id)
         return {"sessionId": session_id}
 
@@ -257,7 +262,8 @@ class AcpServer:
         if not os.path.isabs(cwd):
             cwd = os.path.abspath(cwd)
         root, work_cwd = self._find_root(cwd, session_id)
-        session = {"cwd": work_cwd, "root": root, "target": None, "targets": [], "auto": work_cwd != cwd}
+        session = {"cwd": work_cwd, "root": root, "target": None, "targets": [],
+                   "auto": work_cwd != cwd, "cvss_version": self.cvss_version}
         if session["auto"]:
             try:
                 loaded = Scope.load(os.path.join(root, "scope.json")).targets
@@ -366,6 +372,34 @@ class AcpServer:
             self.message(session_id, "Empty prompt.", "empty")
             return {"stopReason": "end_turn"}
         core_text = self._core_request(text)
+        if core_text.startswith("/cvss"):
+            parts = core_text.split()
+            current = session.get("cvss_version", self.cvss_version)
+            if len(parts) == 1:
+                self.message(session_id, f"CVSS version for this thread: {current}. "
+                                         "Use `/cvss 4.0` or `/cvss 3.1`.", "cvss")
+            elif len(parts) == 2:
+                try:
+                    version = cvss.normalize_version(parts[1])
+                except ValueError as e:
+                    self.message(session_id, f"CVSS error: {e}", "cvss")
+                else:
+                    session["cvss_version"] = version
+                    self.message(session_id, f"CVSS version set to {version} for this thread.", "cvss")
+            else:
+                self.message(session_id, "Usage: /cvss 4.0 | /cvss 3.1", "cvss")
+            return {"stopReason": "end_turn"}
+        if core_text.startswith("/report"):
+            from . import report as report_mod
+
+            try:
+                text = report_mod.acp_report(
+                    session["root"], cvss_version=session.get("cvss_version", self.cvss_version)
+                )
+            except Exception as e:  # noqa: BLE001
+                text = f"Report unavailable: {e}"
+            self.message(session_id, text, "report")
+            return {"stopReason": "end_turn"}
         root = session["root"]
         scope_path = os.path.join(root, "scope.json")
         parsed_targets = self._prompt_targets(core_text)
@@ -472,8 +506,18 @@ class AcpServer:
             f"run {result.get('run')}: stop={result.get('stop')} steps={result.get('steps')} "
             f"claims={claims}"
         )
-        self.message(session_id, summary, "summary")
-        self._record(root, session_id, "agent", "\n\n".join(agent_texts + [summary]).strip())
+        from . import report as report_mod
+
+        try:
+            report_text = report_mod.acp_report(
+                root, run=result.get("run"),
+                cvss_version=session.get("cvss_version", self.cvss_version),
+            )
+        except Exception as e:  # noqa: BLE001
+            report_text = f"Report unavailable: {e}"
+        final_message = summary + ("\n\n" + report_text if report_text else "")
+        self.message(session_id, final_message, "summary")
+        self._record(root, session_id, "agent", "\n\n".join(agent_texts + [final_message]).strip())
         cancel.clear()
         if result.get("stop") == "max_steps":
             return {"stopReason": "max_turn_requests"}
@@ -488,7 +532,7 @@ def _env_steps() -> int | None:
     return value or None
 
 
-def print_t3_config(provider: str = "", model: str = "") -> None:
+def print_t3_config(provider: str = "", model: str = "", cvss_version: str = "4.0") -> None:
     """Print the exact T3 Code Local ACP fields to copy, one argument per row."""
     import shutil
     import sys
@@ -501,6 +545,8 @@ def print_t3_config(provider: str = "", model: str = "") -> None:
         args += ["--provider", provider]
     if model:
         args += ["--model", model]
+    if cvss_version and cvss.normalize_version(cvss_version) != cvss.DEFAULT_VERSION:
+        args += ["--cvss", cvss.normalize_version(cvss_version)]
     print("T3 Code > Settings > Providers > Add provider > Local ACP command\n")
     print("Command:")
     print(f"  {command}\n")
@@ -512,7 +558,7 @@ def print_t3_config(provider: str = "", model: str = "") -> None:
 
 def serve(provider_name: str | None = None, model: str = "", max_steps: int | None = None,
           max_minutes: float = 30.0, stall_steps: int | None = None,
-          in_stream=None, out_stream=None) -> int:
+          cvss_version: str = "4.0", in_stream=None, out_stream=None) -> int:
     server = AcpServer(
         in_stream=in_stream,
         out_stream=out_stream,
@@ -520,5 +566,6 @@ def serve(provider_name: str | None = None, model: str = "", max_steps: int | No
         max_steps=max_steps,
         max_minutes=max_minutes,
         stall_steps=stall_steps,
+        cvss_version=cvss_version,
     )
     return server.serve()

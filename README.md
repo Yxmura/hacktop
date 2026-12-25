@@ -87,7 +87,7 @@ make check     # free, no API cost
 | Seeded bugs detected | 20/20 |
 | Patched controls correct | 20/20 |
 | False positives | 0 |
-| Tests | 188 passed, 1 POSIX-only skip |
+| Tests | 197 passed, 1 POSIX-only skip |
 
 Model track, 8 newest classes, 20 steps each:
 
@@ -119,6 +119,21 @@ Hacktop speaks ACP over stdio. T3 Code launches it as a local ACP command and st
 5. Open a thread in that directory, pick hacktop, send a prompt. Threads resume after restart: history lives in `.hx/acp-history.jsonl` and replays on `session/load`.
 
 T3 launches commands without a shell, so Windows `.cmd` shims will not work. Use the real `python.exe` path.
+
+### End-of-run report
+
+Every completed ACP turn ends with the proven findings for that run. Each finding includes its claim, key, verdict, reason, evidence references, a text PoC built from the recorded evidence, and a CVSS base score with its vector and rationale. Reports include only proven ledger claims. CVSS scoring is base only, from demonstrated impact; temporal and environmental metrics are not assumed, and an unmapped class is reported as not scored.
+
+| Command or flag | Effect |
+|---|---|
+| `/cvss` | show the CVSS version for this thread |
+| `/cvss 3.1` | switch this thread to CVSS 3.1 |
+| `/cvss 4.0` | switch this thread to CVSS 4.0 (default) |
+| `/report` | reprint proven findings for the thread |
+| `hx acp --cvss 3.1` | set the default CVSS version for new threads |
+| `hx report --cvss 3.1` | write Markdown and SARIF with CVSS 3.1 |
+
+`hx acp --print-t3-config --cvss 3.1` includes the flag in the printed argument rows.
 
 ## Run the agent
 
