@@ -85,7 +85,7 @@ make check     # free, no API cost
 | Seeded bugs detected | 20/20 |
 | Patched controls correct | 20/20 |
 | False positives | 0 |
-| Tests | 150 passed, 1 POSIX-only skip |
+| Tests | 154 passed, 1 POSIX-only skip |
 
 Model track, 8 newest classes, 20 steps each:
 
@@ -95,6 +95,25 @@ Model track, 8 newest classes, 20 steps each:
 | Missed | 6 |
 | Fabricated | 0 |
 | Unreproducible | 0 |
+
+## Connect from T3 Code
+
+Hacktop speaks ACP over stdio. T3 Code launches it as a local ACP command and streams the run into a thread.
+
+1. Install in the repo: `pip install -e .`
+2. In the target directory: `python3 -m hx init --target <host:port>` (prompts refuse without a signed scope)
+3. T3 Code: Settings → Providers → Add provider → Local ACP command
+
+| Field | Windows | POSIX |
+|---|---|---|
+| Executable | path to `python.exe` (`python -c "import sys; print(sys.executable)"`) | `hx` |
+| Arguments (one per row) | `-m`, `hx`, `acp` | `acp` |
+| Optional arguments | `--provider`, `openai`, `--model`, `<model>` | same |
+| Environment rows | `OPENAI_API_KEY`, `OPENAI_BASE_URL` (e.g. DeepInfra) | same |
+
+4. Open a thread in that directory, pick hacktop, send a prompt.
+
+T3 launches commands without a shell, so Windows `.cmd` shims will not work. Use the real `python.exe` path.
 
 ## Run the agent
 

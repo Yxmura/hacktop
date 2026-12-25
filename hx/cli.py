@@ -378,6 +378,13 @@ def cmd_canary(args) -> int:
         return 0
 
 
+def cmd_acp(args) -> int:
+    from .acp import serve
+
+    return serve(provider_name=args.provider, model=args.model or "",
+                 max_steps=args.max_steps, max_minutes=args.max_minutes)
+
+
 def cmd_run(args) -> int:
     scope = _scope(args)
     evidence = _evidence(args)
@@ -586,6 +593,14 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("canary", help="run the out-of-band listener")
     s.add_argument("--port", type=int, default=0)
     s.set_defaults(func=cmd_canary)
+
+    s = sub.add_parser("acp", help="serve as an ACP agent over stdio (for T3 Code and other ACP clients)")
+    s.add_argument("--provider")
+    s.add_argument("--model", default="")
+    s.add_argument("--max-steps", type=int, default=None,
+                   help="per-prompt step cap (default: $HX_MAX_STEPS, hx config, or 100)")
+    s.add_argument("--max-minutes", type=float, default=30.0)
+    s.set_defaults(func=cmd_acp)
 
     s = sub.add_parser("run", help="run the agent")
     s.add_argument("-p", "--prompt", required=True)

@@ -1841,6 +1841,81 @@ class EgressProxyTest(unittest.TestCase):
                 proxy.stop()
 
 
+class AcpTest(unittest.TestCase):
+    """ACP over stdio: initialize, session/new, session/prompt, cancel."""
+
+    def _run_acp(self, lines, script, with_scope=True):
+        from hx.acp import AcpServer
+
+        tmp = tempfile.mkdtemp()
+        if with_scope:
+            root = os.path.join(tmp, ".hx")
+            make_scope(root, 9999)
+        text_in = io.StringIO()
+        for obj in lines:
+            text_in.write(json.dumps(obj).replace("{CWD}", tmp.replace("\\", "/")) + "\n")
+        text_in.seek(0)
+        out = io.StringIO()
+        stub = StubProvider(script)
+        server = AcpServer(in_stream=text_in, out_stream=out, provider_factory=lambda: stub)
+        self.assertEqual(server.serve(), 0)
+        return [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+
+    def _handshake(self):
+        return [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}},
+            {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "{CWD}", "mcpServers": []}},
+        ]
+
+    def test_acp_initialize_new_prompt_streams_and_ends_turn(self):
+        script = [Resp("checking", [ToolCall("c1", "bash", {"cmd": "echo hello-acp"})], {"in": 1, "out": 1}),
+                  Resp("done", [], {"in": 1, "out": 1})]
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "assess the target"}]}},
+        ], script)
+        by_id = {m.get("id"): m for m in msgs if "id" in m}
+        self.assertEqual(by_id[1]["result"]["agentInfo"]["name"], "hacktop")
+        self.assertEqual(by_id[1]["result"]["protocolVersion"], 1)
+        self.assertEqual(by_id[2]["result"]["sessionId"], "hx-1")
+        self.assertEqual(by_id[3]["result"], {"stopReason": "end_turn"})
+        updates = [m["params"]["update"] for m in msgs if m.get("method") == "session/update"]
+        kinds = [u["sessionUpdate"] for u in updates]
+        self.assertIn("agent_message_chunk", kinds)
+        tool_calls = [u for u in updates if u["sessionUpdate"] == "tool_call"]
+        self.assertEqual(tool_calls[0]["title"], "echo hello-acp")
+        self.assertTrue(any(u["sessionUpdate"] == "tool_call_update" and u["status"] == "completed"
+                            for u in updates))
+
+    def test_acp_cancel_returns_cancelled_stop_reason(self):
+        script = [Resp("x", [ToolCall("c1", "bash", {"cmd": "echo hi"})], {"in": 1, "out": 1}),
+                  Resp("done", [], {"in": 1, "out": 1})]
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "hx-1"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "go"}]}},
+        ], script)
+        by_id = {m.get("id"): m for m in msgs if "id" in m}
+        self.assertEqual(by_id[3]["result"], {"stopReason": "cancelled"})
+
+    def test_acp_prompt_without_scope_refuses_with_instructions(self):
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "go"}]}},
+        ], [], with_scope=False)
+        by_id = {m.get("id"): m for m in msgs if "id" in m}
+        self.assertEqual(by_id[3]["result"], {"stopReason": "refusal"})
+        texts = [m["params"]["update"]["content"]["text"] for m in msgs
+                 if m.get("method") == "session/update"]
+        self.assertTrue(any("hx init" in t for t in texts))
+
+    def test_acp_unknown_method_is_jsonrpc_error(self):
+        msgs = self._run_acp([
+            {"jsonrpc": "2.0", "id": 9, "method": "session/load", "params": {}},
+        ], [])
+        self.assertEqual(msgs[0]["error"]["code"], -32601)
+
+
 class CliTest(unittest.TestCase):
     def test_max_steps_is_configurable(self):
         from hx.cli import _max_steps, build_parser
