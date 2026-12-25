@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -80,6 +81,25 @@ def _windows_shell() -> str | None:
         if found and os.path.basename(os.path.dirname(found)).lower() != "system32":
             return found
     return shutil.which("bash") or shutil.which("sh")
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the shell and every child so a timed-out pipeline cannot keep the pipes open."""
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=10)
+        except Exception:  # noqa: BLE001 - best effort before proc.kill
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def run_bash(
@@ -158,26 +178,34 @@ def run_bash(
             additions = [d for d in git_bins if os.path.isdir(d) and d.lower() not in have]
             if additions:
                 env["PATH"] = current + (os.pathsep if current else "") + os.pathsep.join(additions)
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,  # never inherit ACP/protocol stdin
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
             start_new_session=True,  # own process group: `pkill`/`kill` cannot signal the harness
         )
-        out, code = (proc.stdout or "") + (proc.stderr or ""), proc.returncode
-    except subprocess.TimeoutExpired as e:
-        out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        out += f"\n[timeout after {timeout}s]"
-        code = 124
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            out, code = (stdout or "") + (stderr or ""), proc.returncode
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
+            out = (stdout or "") + (stderr or "") + f"\n[timeout after {timeout}s]"
+            code = 124
     except Exception as e:  # noqa: BLE001
         out, code = f"{type(e).__name__}: {e}", 125
 
     elapsed = int((__import__("time").time() - started) * 1000)
-    view = truncate(out, head=3000, tail=1800)
+    view = truncate(out, head=5200, tail=2500)
     result = {"exit_code": code, "elapsed_ms": elapsed, "bytes": len(out)}
     if view is None:
         result["output"] = out

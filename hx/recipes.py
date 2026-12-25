@@ -58,9 +58,10 @@ becomes a paired probe never becomes a verdict; this is the step most hunters sk
 
   state.delta (grade A): for bugs nobody wrote a page for - mass assignment, privilege escalation,
     price or quantity tampering, approval bypass. Point read_url at state you can re-read (`/me`),
-    act_url at the write, and name the smuggled `field`. The oracle sends the same write WITHOUT
-    that field as the control arm; if both arms move the field, the verdict is inconclusive, not
-    proven, because the change is not attributable to what you smuggled.
+    act_url at the write, and name the smuggled `field`. Put only normal fields in act_body; the
+    oracle injects the smuggled field, and a field already in act_body is a PARAM ERROR. The oracle
+    sends the same write WITHOUT that field as the control arm; if both arms move the field, the
+    verdict is inconclusive, not proven, because the change is not attributable to what you smuggled.
 
   race.limit (grade A, positive only): base/path/read_path contain {race} for a fresh one-redemption
     resource. Each attempt jointly dispatches two requests, then sends two sequential controls and two

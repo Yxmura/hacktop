@@ -85,16 +85,18 @@ make check     # free, no API cost
 | Seeded bugs detected | 20/20 |
 | Patched controls correct | 20/20 |
 | False positives | 0 |
-| Tests | 163 passed, 1 POSIX-only skip |
+| Tests | 177 passed, 1 POSIX-only skip |
 
 Model track, 8 newest classes, 20 steps each:
 
 | Result | Count |
 |---|---|
-| Proved | 2 (`graphql`, `cmdinject`) |
-| Missed | 6 |
+| Proved | 7 (`bodyidor`, `graphql`, `cmdinject`, `xxe`, `corsbrowser`, `csrf`, `race`) |
+| Missed | 1 (`authxss`) |
 | Fabricated | 0 |
 | Unreproducible | 0 |
+
+Latest authorized run; `authxss` proved in an earlier 20-step run, so all eight classes have converted at least once.
 
 ## Connect from T3 Code
 
@@ -128,5 +130,6 @@ python3 -m hx run -p "Map http://127.0.0.1:8080 and prove what you can" --max-st
 - Optional: `mitmproxy` for HTTPS bodies
 - Full bench: POSIX shell + Chrome, Chromium, or Edge
 - Steps: 100 by default for `hx run`, 20 for bench measurement. Set with `--max-steps N`, `HX_MAX_STEPS=N`, or inside hx itself: `hx config set max_steps 80` (applies next turn, even mid-run)
+- Scratchpad: crawl seeds one open item per probe family; `hx pad next` prints the next runnable probe with `--pad <id>`, which scratches it off after the verdict; `hx pad ls`, `hx pad skip <id> --note ...`, and `hx pad add <text>` manage the rest
 
 Long version: [docs/bench.md](docs/bench.md)

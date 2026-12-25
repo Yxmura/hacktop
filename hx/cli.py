@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 
@@ -59,6 +60,45 @@ def _ledger(args) -> Ledger:
     return Ledger(os.path.join(_root(args), "ledger.jsonl"))
 
 
+PLACEHOLDER = re.compile(r"\{\$[A-Za-z0-9_]+\}")
+
+
+def _placeholders(value) -> set[str]:
+    if isinstance(value, dict):
+        out: set[str] = set()
+        for item in value.values():
+            out |= _placeholders(item)
+        return out
+    if isinstance(value, (list, tuple)):
+        out = set()
+        for item in value:
+            out |= _placeholders(item)
+        return out
+    if isinstance(value, str):
+        return set(PLACEHOLDER.findall(value))
+    return set()
+
+
+def _second_origins(scope) -> dict[tuple[str, int | None], str]:
+    """Pick another signed target on the same port so CORS/CSRF attack URLs need no placeholder."""
+    by_port: dict[int | None, list[tuple[str, str]]] = {}
+    for target in scope.doc.get("targets") or []:
+        port = target.get("port")
+        scheme = "https" if port == 443 else "http"
+        by_port.setdefault(port, []).append((target.get("host") or "", scheme))
+    out: dict[tuple[str, int | None], str] = {}
+    for port, rows in by_port.items():
+        if len(rows) < 2:
+            continue
+        for host, scheme in rows:
+            other = next((row for row in rows if row[0] != host), None)
+            if not other:
+                continue
+            suffix = "" if port in (None, 80, 443) else f":{port}"
+            out[(host, port)] = f"{other[1]}://{other[0]}{suffix}"
+    return out
+
+
 def _params(pairs: list[str] | None, json_file: str | None) -> dict:
     out: dict = {}
     for pair in pairs or []:
@@ -69,9 +109,12 @@ def _params(pairs: list[str] | None, json_file: str | None) -> dict:
             out[key] = json.loads(value)
         except json.JSONDecodeError:
             out[key] = value
-    if json_file:
+    if json_file and json_file not in ("/dev/null", "NUL", "nul"):
         with open(json_file) as f:
-            out.update(json.load(f))
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("--json-file must contain one JSON object")
+        out.update(loaded)
     return out
 
 
@@ -170,7 +213,19 @@ def cmd_oracle(args) -> int:
     except KeyError as e:
         print(e, file=sys.stderr)
         return 2
-    params = _params(args.param, args.json_file)
+    try:
+        params = _params(args.param, args.json_file)
+    except (OSError, ValueError) as e:
+        print(f"PARAM ERROR: bad --json-file {args.json_file!r}: {e}", file=sys.stderr)
+        return 2
+    unfilled = sorted(_placeholders(params))
+    if unfilled:
+        print(
+            f"PARAM ERROR: unfilled placeholders {unfilled}; fill every {{$...}} before running\n"
+            f"{_param_skeleton(name, oracle, params)}",
+            file=sys.stderr,
+        )
+        return 2
     if getattr(args, "validate", False):
         missing = [k for k in oracle.requires if not params.get(k)]
         if missing:
@@ -206,6 +261,16 @@ def cmd_oracle(args) -> int:
         claim = ledger.assert_claim(args.subject, args.predicate or f"{name} verdict", run=evidence.run_id)
         claim = ledger.attach(claim["id"], payload)
         print(f"claim {claim['id']} -> {claim['status']}  ({args.subject})")
+    if getattr(args, "pad", None):
+        from .pad import Pad
+
+        pad = Pad(os.path.join(_root(args), "pad.jsonl"))
+        note = f"{verdict.status}/{verdict.grade}: {verdict.reason[:160]}"
+        item = pad.update(args.pad, status="done", note=note)
+        if item:
+            print(f"pad {item['id']} -> done  ({verdict.status}/{verdict.grade})")
+        else:
+            print(f"pad {args.pad}: no such item", file=sys.stderr)
     return EXIT.get(verdict.status, 1)
 
 
@@ -229,20 +294,44 @@ def cmd_surface(args) -> int:
         except ScopeError as e:
             print(f"IDENTITY ERROR: {e}", file=sys.stderr)
             return 2
+        try:
+            from .pad import Pad
+            from .surface import plan as plan_probes
+
+            scope = _scope(args)
+            identities = list((scope.doc.get("identities") or {}).keys())
+            pad = Pad(os.path.join(_root(args), "pad.jsonl"))
+            added, total = pad.seed(
+                plan_probes(surface.all(), identities, _second_origins(scope)), compact=True
+            )
+            result["scratchpad"] = f"{total} items ({added} new); run `hx pad next` and scratch items off"
+        except Exception:  # noqa: BLE001 - a scratchpad failure must not hide the crawl result
+            pass
         print(json.dumps(result, indent=2))
         return 0
     if args.action == "plan":
-        from .surface import plan, plan_commands
+        from collections import Counter
+
+        from .surface import compact_plan, plan, plan_commands
 
         rows = surface.all()
         if args.untested:
             rows = [e for e in rows if not e.tested]
-        identities = list((_scope(args).doc.get("identities") or {}).keys())
-        proposals = plan(rows, identities)
+        scope = _scope(args)
+        identities = list((scope.doc.get("identities") or {}).keys())
+        proposals = plan(rows, identities, _second_origins(scope))
         if getattr(args, "oracle", None):
             proposals = [p for p in proposals if p["oracle"] == args.oracle]
-        print(f"# {len(rows)} entries, {len(identities)} identities; fill every {{$PLACEHOLDER}} and run")
-        for line in plan_commands(proposals):
+        counts = Counter(p["oracle"] for p in proposals if p["oracle"])
+        summary = ", ".join(f"{name}={count}" for name, count in counts.most_common())
+        print(f"# {len(rows)} entries, {len(identities)} identities; {len(proposals)} proposals: {summary or 'none'}")
+        show = proposals
+        compact = not getattr(args, "all", False) and not getattr(args, "oracle", None)
+        if compact:
+            show = compact_plan(proposals)
+            print(f"# top {len(show)} probes (one per family); --oracle <name> or --all for the rest")
+        print("# fill every {$PLACEHOLDER} and run")
+        for line in plan_commands(show, short_subject=compact):
             print(line)
         return 0
     if args.action in ("ls", "writes"):
@@ -257,6 +346,7 @@ def cmd_surface(args) -> int:
             ids = f"  identities={','.join(e.identities)}" if e.identities else ""
             print(f"{e.method:6} {e.key:52} {flag:8} {e.source:11} {fields}{ids}")
         print(f"\n{len(rows)} entries")
+        print("next: hx surface plan prints runnable probes; hx pad ls tracks open probes")
         return 0
     if args.action == "claim":
         if not surface.get(key):
@@ -398,7 +488,8 @@ def cmd_acp(args) -> int:
         print_t3_config(args.provider or "", args.model or "")
         return 0
     return serve(provider_name=args.provider, model=args.model or "",
-                 max_steps=args.max_steps, max_minutes=args.max_minutes)
+                 max_steps=args.max_steps, max_minutes=args.max_minutes,
+                 stall_steps=args.stall_steps)
 
 
 def cmd_run(args) -> int:
@@ -469,6 +560,54 @@ def cmd_recipe(args) -> int:
     from .recipes import render
 
     print(render(args.name))
+    return 0
+
+
+def cmd_pad(args) -> int:
+    from .pad import Pad, render, render_next
+
+    pad = Pad(os.path.join(_root(args), "pad.jsonl"))
+    action = args.action or "ls"
+    if action == "ls":
+        print(render(pad.all()))
+        return 0
+    if action == "next":
+        print(render_next(pad.next_open()))
+        return 0
+    if action == "seed":
+        from .surface import plan
+
+        scope = _scope(args)
+        identities = list((scope.doc.get("identities") or {}).keys())
+        added, total = pad.seed(
+            plan(_surface(args).all(), identities, _second_origins(scope)), compact=not args.all
+        )
+        print(f"seeded {added} new item(s); {total} total")
+        print(render(pad.all()))
+        return 0
+    if action == "add":
+        text = " ".join([args.item or ""] + list(args.text or [])).strip()
+        if not text:
+            print("usage: hx pad add <text>", file=sys.stderr)
+            return 2
+        item = pad.add(text)
+        print(f"{item['id']} open  {item['text']}")
+        return 0
+    item_id = args.item
+    if not item_id:
+        print(f"usage: hx pad {action} <id>", file=sys.stderr)
+        return 2
+    if action == "note":
+        note = " ".join(args.text or []).strip()
+        item = pad.update(item_id, note=note)
+    else:
+        status = {"done": "done", "skip": "skipped", "reopen": "open"}[action]
+        item = pad.update(item_id, status=status, note=args.note or None)
+    if not item:
+        print(f"no such item {item_id!r}; run `hx pad ls`", file=sys.stderr)
+        return 2
+    note = f"  -- {item['note']}" if item.get("note") else ""
+    print(f"{item['id']} {item['status']}  {item['text']}{note}")
     return 0
 
 
@@ -570,6 +709,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--timeout", type=float, default=10.0)
     s.add_argument("--validate", action="store_true", help="check required params and print a skeleton; executes nothing")
     s.add_argument("--stability", type=int, default=3, help="attempts required before believing a refutation")
+    s.add_argument("--pad", help="scratchpad item id to mark done automatically after this verdict")
     s.set_defaults(func=cmd_oracle)
 
     s = sub.add_parser("surface", help="attack surface map")
@@ -584,8 +724,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--ttl", type=float, default=900.0)
     s.add_argument("--untested", action="store_true")
     s.add_argument("--oracle", help="with plan: only proposals for this oracle")
+    s.add_argument("--all", action="store_true", help="with plan: print every proposal, not one per family")
     s.add_argument("--writes", action="store_true", help="only non-GET entries, with their fields")
     s.set_defaults(func=cmd_surface)
+
+    s = sub.add_parser("pad", help="durable scratchpad checklist of probes to work through")
+    s.add_argument("action", nargs="?", default="ls",
+                   choices=["ls", "next", "seed", "add", "done", "skip", "reopen", "note"])
+    s.add_argument("item", nargs="?")
+    s.add_argument("text", nargs="*")
+    s.add_argument("--note", default="")
+    s.add_argument("--all", action="store_true", help="with seed: include every proposal, not one per family")
+    s.set_defaults(func=cmd_pad)
 
     s = sub.add_parser("claim", help="claims ledger")
     s.add_argument("action", choices=["add", "list", "show", "summary"])
@@ -623,6 +773,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-steps", type=int, default=None,
                    help="per-prompt step cap (default: $HX_MAX_STEPS, hx config, or 100)")
     s.add_argument("--max-minutes", type=float, default=30.0)
+    s.add_argument("--stall-steps", type=int, default=None,
+                   help="quiet steps before no_progress (default: same as the step cap; 0 disables)")
     s.add_argument("--print-t3-config", action="store_true",
                    help="print the exact T3 Code Local ACP fields and exit")
     s.set_defaults(func=cmd_acp)
@@ -638,7 +790,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--cwd", default=".")
     s.add_argument("--provider")
     s.add_argument("--model")
-    s.add_argument("--timeout", type=float, default=180.0)
+    s.add_argument("--timeout", type=float, default=120.0)
     s.add_argument("--canary", action="store_true")
     s.add_argument("--egress-proxy", action="store_true", help="stdlib allow-listing proxy (no TLS visibility)")
     s.add_argument("--mitm", action="store_true", help="mitmproxy: HTTPS evidence + HAR (needs mitmdump)")

@@ -213,7 +213,8 @@ class Surface:
                 if entry:
                     forms += 1
         return {"engine": engine, "seen": len(urls), "new": added, "forms": forms,
-                "out_of_scope": denied, "identity": identity}
+                "out_of_scope": denied, "identity": identity,
+                "next": "hx surface plan prints runnable probes; execute them first"}
 
     def _katana(self, base_url: str, depth: int, limit: int, timeout: float, headers: dict) -> list[str]:
         cmd = ["katana", "-u", base_url, "-silent", "-d", str(depth), "-timeout", "5", "-c", "5"]
@@ -330,55 +331,116 @@ def _url(e: "Entry") -> str:
     return f"{e.scheme}://{e.host}{port}{e.template}"
 
 
-def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[dict]:
+def _login_template(entries: list["Entry"], origin: str) -> str | None:
+    for e in entries:
+        if e.method.upper() != "GET":
+            continue
+        path = e.template.split("?")[0]
+        low = path.lower()
+        if not any(h in low for h in ("/login", "/signin", "/auth")):
+            continue
+        for param in ("as", "user", "username"):
+            if param in e.params:
+                return f"{origin}{path}?{param}=" + "{$USERNAME}" + "&next={next}"
+    return None
+
+
+def _private_view(entries: list["Entry"]) -> str | None:
+    for preferred in ("/private", "/account", "/me", "/settings", "/profile", "/dashboard"):
+        if any(e.method.upper() == "GET" and e.template == preferred for e in entries):
+            return preferred
+    return None
+
+
+def _preferred_read(entries: list["Entry"]) -> str | None:
+    for preferred in ("/csrf-state", "/account", "/me", "/settings", "/whoami"):
+        if any(e.method.upper() == "GET" and e.template == preferred for e in entries):
+            return preferred
+    for e in entries:
+        if e.method.upper() == "GET" and e.template != "/users" and any(h in e.template for h in READ_HINTS):
+            return e.template
+    return None
+
+
+def _ident(first_id: str | None, second_id: str | None = None, *, two: bool = False) -> dict:
+    if first_id:
+        params = {"identity_a": first_id}
+        if two:
+            params["identity_b"] = second_id or "{$IDENTITY_B}"
+        return params
+    if two:
+        return {"headers_a": "{$HEADERS_A}", "headers_b": "{$HEADERS_B}"}
+    return {}
+
+
+def plan(entries: list["Entry"], identities: list[str] | None = None,
+         second_origins: dict[tuple[str, int | None], str] | None = None) -> list[dict]:
     """One runnable proposal per likely probe. Advisory: the model still decides and interprets."""
     identities = identities or []
+    enforce_second_origin = second_origins is not None
+    second_origins = second_origins or {}
     reads = [_url(e) for e in entries if any(h in e.template for h in READ_HINTS)]
+    preferred_read = _preferred_read(entries)
+    preferred_read_url = next((_url(e) for e in entries if e.template == preferred_read), None)
+    root_view = "/" if any(e.method.upper() == "GET" and e.template == "/" for e in entries) else None
     out: list[dict] = []
     static = 0
     for e in entries:
         url, method, fields = _url(e), e.method.upper(), list(e.params)
         first_id = e.identities[0] if e.identities else (identities[0] if identities else None)
         second_id = e.identities[1] if len(e.identities) > 1 else (identities[1] if len(identities) > 1 else None)
+        origin = url[: len(url) - len(e.template)]
+        login_template = _login_template(entries, origin)
+        has_second_origin = (e.host, e.port) in second_origins
+        can_cross_origin = has_second_origin or not enforce_second_origin
+        second_origin = second_origins.get((e.host, e.port), "{$SECOND_ORIGIN}")
 
         if method != "GET":  # write side: logic, mass assignment, stored injection
             if "graphql" in e.template.lower():
+                params = {
+                    "base": origin,
+                    "path_other": e.template,
+                    "path_own": e.template,
+                    "path_missing": e.template,
+                    "method": method,
+                    "body_other": "{$OTHER_BODY}",
+                    "body_own": "{$OWN_BODY}",
+                    "body_missing": "{$MISSING_BODY}",
+                    "nonce_path": "{$NONCE_PATH}",
+                }
+                params.update(_ident(first_id, second_id, two=True))
                 out.append({
                     "oracle": "idor.differential",
                     "why": "GraphQL object read: swap body object ids across identities; use an exact nonce_path",
-                    "params": {
-                        "base": url[: len(url) - len(e.template)],
-                        "path_other": e.template,
-                        "path_own": e.template,
-                        "path_missing": e.template,
-                        "method": method,
-                        "body_other": "{$OTHER_BODY}",
-                        "body_own": "{$OWN_BODY}",
-                        "body_missing": "{$MISSING_BODY}",
-                        "nonce_path": "{$NONCE_PATH}",
-                        "identity_a": first_id or "{$IDENTITY}",
-                        "identity_b": second_id or "{$IDENTITY_B}",
-                    },
+                    "params": params,
                 })
-            origin = url[: len(url) - len(e.template)]
             low_fields = [f.lower() for f in fields]
             low_path = e.template.lower()
-            if "graphql" not in low_path and first_id and second_id and (
+            parts = [part for part in low_path.split("/") if part]
+            object_path = any(part in
+                              ("profile", "profiles", "account", "accounts", "user", "users",
+                               "order", "orders", "document", "documents", "invoice", "invoices")
+                              for part in parts)
+            action_path = any(part in
+                              ("update", "delete", "create", "edit", "save", "change", "email",
+                               "settings", "comment", "redeem", "claim")
+                              for part in parts)
+            if "graphql" not in low_path and (
                 any(f in ("id", "user_id", "userid", "account_id", "owner", "owner_id", "customer_id")
                     for f in low_fields)
-                or any(part in low_path for part in
-                       ("/profile", "/account", "/user", "/order", "/document", "/invoice"))
+                or (object_path and not action_path)
             ):
+                params = {
+                    "base": origin, "path_other": e.template, "path_own": e.template,
+                    "path_missing": e.template, "method": method,
+                    "body_other": "{$OTHER_BODY}", "body_own": "{$OWN_BODY}",
+                    "body_missing": "{$MISSING_BODY}",
+                }
+                params.update(_ident(first_id, second_id, two=True))
                 out.append({
                     "oracle": "idor.differential",
                     "why": "JSON body object read: swap body object ids across identities",
-                    "params": {
-                        "base": origin, "path_other": e.template, "path_own": e.template,
-                        "path_missing": e.template, "method": method,
-                        "body_other": "{$OTHER_BODY}", "body_own": "{$OWN_BODY}",
-                        "body_missing": "{$MISSING_BODY}",
-                        "identity_a": first_id, "identity_b": second_id,
-                    },
+                    "params": params,
                 })
             if "{id}" in e.template and any(h in low_path for h in
                                              ("redeem", "claim", "coupon", "voucher", "transfer", "reserve", "checkout")):
@@ -387,29 +449,42 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
                     read_path = e.template.rsplit("/", 1)[0].replace("{id}", "{race}")
                 else:
                     read_path = race_path
+                race_params = {"base": origin, "path": race_path, "read_path": read_path}
+                if "mode" in fields:
+                    race_params["mode_param"] = "mode"
+                if first_id:
+                    race_params["identity_a"] = first_id
                 out.append({
                     "oracle": "race.limit",
                     "why": "one-redemption invariant: joint dispatch must not redeem twice",
-                    "params": {
-                        "base": origin, "path": race_path, "read_path": read_path,
-                        "identity_a": first_id or "{$IDENTITY}",
-                    },
+                    "params": race_params,
                 })
-            if first_id and any(h in low_path or h in " ".join(low_fields) for h in
-                                ("email", "password", "role", "admin", "settings",
-                                 "update", "delete", "transfer", "phone", "address")):
+            if can_cross_origin and any(h in low_path or h in " ".join(low_fields) for h in
+                                        ("email", "password", "role", "admin", "settings",
+                                         "update", "delete", "transfer", "phone", "address")):
+                csrf_field = next(
+                    (f for f in fields if f.lower() in
+                     ("email", "password", "role", "admin", "phone", "address", "transfer")),
+                    fields[0] if fields else "email",
+                )
+                csrf_params = {
+                    "kind": "csrf", "base": origin, "path": e.template,
+                    "login_url": login_template or "{$LOGIN_URL}?next={next}",
+                    "attack_url": f"{second_origin}/attack?kind=csrf&target={{target}}&nonce={{nonce}}"
+                                  "&marker={marker}&identity={identity}&value={value}&field={field}",
+                    "identity_marker": "{$IDENTITY_MARKER}",
+                    "field": csrf_field,
+                    "value_path": csrf_field if csrf_field in ("email", "role", "phone", "address") else "{$VALUE_PATH}",
+                    "read_path": preferred_read or "{$READ_PATH}",
+                }
+                if first_id:
+                    csrf_params["identity_a"] = first_id
+                else:
+                    csrf_params["headers_a"] = "{$HEADERS_A}"
                 out.append({
                     "oracle": "browser.identity",
                     "why": "CSRF: a cross-origin authenticated form must not change this state",
-                    "params": {
-                        "kind": "csrf", "base": origin, "path": e.template,
-                        "login_url": "{$LOGIN_URL}?next={next}",
-                        "attack_url": "{$SECOND_ORIGIN}/attack?target={target}&nonce={nonce}"
-                                      "&marker={marker}&identity={identity}&value={value}&field={field}",
-                        "identity_marker": "{$IDENTITY_MARKER}",
-                        "field": fields[0], "value_path": "{$VALUE_PATH}",
-                        "identity_a": first_id,
-                    },
+                    "params": csrf_params,
                 })
             cmd_field = next((f for f in fields if f.lower() in
                               ("cmd", "command", "exec", "shell", "ping", "host", "ip", "hostname")), None)
@@ -417,94 +492,118 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
                            for f in low_fields) or any(h in low_path for h in
                                                         ("xml", "parse", "import", "upload", "feed"))
             if cmd_field:
+                params = {"kind": "cmd", "url_template": f"{url}?{cmd_field}={{payload}}", "method": method}
+                params.update(_ident(first_id))
                 out.append({
                     "oracle": "oob.inject",
                     "why": "command-shaped field: injected command must fetch a fresh canary nonce",
-                    "params": {
-                        "kind": "cmd", "url_template": f"{url}?{cmd_field}={{payload}}", "method": method,
-                        "identity_a": first_id or "{$IDENTITY}",
-                    },
+                    "params": params,
                 })
             elif xml_hint:
+                params = {"kind": "xxe", "url_template": url, "body": "{payload}", "method": "POST"}
+                params.update(_ident(first_id))
                 out.append({
                     "oracle": "oob.inject",
                     "why": "XML-shaped input: external entity must fetch a fresh canary nonce",
-                    "params": {
-                        "kind": "xxe", "url_template": url, "body": "{payload}", "method": "POST",
-                        "identity_a": first_id or "{$IDENTITY}",
-                    },
+                    "params": params,
                 })
             if fields and reads:
+                params = {
+                    "read_url": preferred_read_url or (reads[0] if reads else "{$READ_URL}"),
+                    "act_url": url,
+                    "act_method": method,
+                    "field": "{$FIELD}",  # role, price, credit, verified, is_admin
+                    "act_body": {f: "{$VAL}" for f in fields},
+                }
+                params.update(_ident(first_id))
                 out.append({
                     "oracle": "state.delta",
                     "why": "a write that takes fields: try a field the read side returns and the write does not ask for",
-                    "params": {
-                        "read_url": reads[0] if reads else "{$READ_URL}",
-                        "act_url": url,
-                        "act_method": method,
-                        "field": "{$FIELD}",  # role, price, credit, verified, is_admin
-                        "act_body": {f: "{$VAL}" for f in fields},
-                        "identity_a": first_id or "{$IDENTITY}",
-                    },
+                    "params": params,
                 })
             if fields:
-                xss_params = {"base": f"{e.scheme}://{e.host}{(':' + str(e.port)) if e.port else ''}",
-                              "path": e.template, "method": method, "param": fields[0],
-                              "view_path": urllib.parse.urlsplit(reads[0]).path if reads else "{$VIEW_PATH}",
-                              "identity_a": first_id or "{$IDENTITY}"}
-                xss_why = "if the write is rendered back, execution is provable; reflection is not"
-                if e.identities:
-                    xss_params.update(login_url="{$LOGIN_URL}", identity_marker="{$IDENTITY_MARKER}")
-                    xss_why = "authenticated write: execution must land in a private logged-in page"
-                out.append({"oracle": "xss.execute", "why": xss_why, "params": xss_params})
+                xss_base = f"{e.scheme}://{e.host}{(':' + str(e.port)) if e.port else ''}"
+                xss_params = {"base": xss_base, "path": e.template, "method": method, "param": fields[0],
+                              "view_path": root_view or (urllib.parse.urlsplit(reads[0]).path if reads else "{$VIEW_PATH}")}
+                if first_id:
+                    xss_params["identity_a"] = first_id
+                out.append({
+                    "oracle": "xss.execute",
+                    "why": "if the write is rendered back, execution is provable; reflection is not",
+                    "params": xss_params,
+                })
+                private_view = _private_view(entries)
+                content_write = any(f in ("comment", "message", "body", "content", "text", "note", "feedback")
+                                    for f in low_fields) or any(h in low_path for h in
+                                                                ("/comment", "/message", "/post", "/feedback"))
+                if e.identities or (login_template and private_view and content_write):
+                    auth_params = {
+                        "base": xss_base, "path": e.template, "method": method, "param": fields[0],
+                        "view_path": private_view or xss_params["view_path"],
+                        "login_url": login_template or "{$LOGIN_URL}?next={next}",
+                        "identity_marker": "{$IDENTITY_MARKER}",
+                    }
+                    if first_id:
+                        auth_params["identity_a"] = first_id
+                    else:
+                        auth_params["headers_a"] = "{$HEADERS_A}"
+                    out.append({
+                        "oracle": "xss.execute",
+                        "why": "authenticated write: execution must land in a private logged-in page",
+                        "params": auth_params,
+                    })
             continue
 
         if "{id}" in e.template:
-            idor_params = {"base": url[: len(url) - len(e.template)], "path_other": e.template,
-                           "path_own": e.template}
-            if first_id:
-                idor_params.update(identity_a=first_id, identity_b=second_id or "{$IDENTITY_B}")
-            else:
-                idor_params.update(headers_a="{$HEADERS_A}", headers_b="{$HEADERS_B}")
+            idor_params = {"base": origin, "path_other": e.template, "path_own": e.template}
+            idor_params.update(_ident(first_id, second_id, two=True))
             out.append({
                 "oracle": "idor.differential",
                 "why": "parameterised object: swap the id between two real identities",
                 "params": idor_params,
             })
-        if e.identities and any(h in e.template.lower() for h in
-                                ("/api/", "/me", "/account", "/profile", "/config", "/settings")):
+        low_get = e.template.lower()
+        if can_cross_origin and (
+            (low_get.startswith("/api/") and low_get not in ("/api/profile", "/api/graphql"))
+            or low_get in ("/me", "/account", "/profile", "/settings", "/private", "/whoami")
+            or low_get.startswith(("/me/", "/account/", "/settings/"))
+        ) and not any(low_get.endswith(x) for x in ("/update", "/delete", "/email", "/comment")):
+            cors_params = {
+                "kind": "cors", "base": origin, "path": e.template,
+                "login_url": login_template or "{$LOGIN_URL}?next={next}",
+                "attack_url": f"{second_origin}/attack?kind=cors&target={{target}}&nonce={{nonce}}"
+                              "&marker={marker}&identity={identity}",
+                "identity_marker": "{$IDENTITY_MARKER}",
+            }
+            if first_id:
+                cors_params["identity_a"] = first_id
+            else:
+                cors_params["headers_a"] = "{$HEADERS_A}"
             out.append({
                 "oracle": "browser.identity",
                 "why": "browser CORS: a credentialed cross-origin read of this private route must fail",
-                "params": {
-                    "kind": "cors", "base": url[: len(url) - len(e.template)], "path": e.template,
-                    "login_url": "{$LOGIN_URL}?next={next}",
-                    "attack_url": "{$SECOND_ORIGIN}/attack?target={target}&nonce={nonce}"
-                                  "&marker={marker}&identity={identity}",
-                    "identity_marker": "{$IDENTITY_MARKER}",
-                    "identity_a": first_id,
-                },
+                "params": cors_params,
             })
         if fields:
             low = " ".join(fields).lower()
             cmd_field = next((f for f in fields if f.lower() in
                               ("cmd", "command", "exec", "shell", "ping", "host", "ip", "hostname")), None)
             if cmd_field:
+                params = {"kind": "cmd", "url_template": f"{url}?{cmd_field}={{payload}}"}
+                params.update(_ident(first_id))
                 out.append({
                     "oracle": "oob.inject",
                     "why": "command-shaped field: injected command must fetch a fresh canary nonce",
-                    "params": {
-                        "kind": "cmd", "url_template": f"{url}?{cmd_field}={{payload}}",
-                        "identity_a": first_id or "{$IDENTITY}",
-                    },
+                    "params": params,
                 })
             elif any(h in low for h in URL_HINTS):
                 url_field = _hint_field(fields, "ssrf")
+                params = {"url_template": f"{url}?{url_field}={{canary}}/{{nonce}}", "wait": 3}
+                params.update(_ident(first_id))
                 out.append({
                     "oracle": "ssrf.oob",
                     "why": "a parameter that takes a URL: point it at the canary and require the control to stay silent",
-                    "params": {"url_template": f"{url}?{url_field}={{canary}}/{{nonce}}", "wait": 3,
-                               "identity_a": first_id or "{$IDENTITY}"},
+                    "params": params,
                 })
             kind = None
             if any(h in low for h in REDIRECT_HINTS):
@@ -526,10 +625,8 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
             classproof = kind in CLASS_PROOFS
             header_only = kind in ("cors", "host", "cache")
             field = _hint_field(fields, kind)
-            params = {
-                "url_template": url if header_only else f"{url}?{field}={{value}}",
-                "identity_a": first_id or "{$IDENTITY}",
-            }
+            params = {"url_template": url if header_only else f"{url}?{field}={{value}}"}
+            params.update(_ident(first_id))
             params.update(concrete)
             if not classproof:
                 params.update(value="{$PAYLOAD}", benign="{$BENIGN}")
@@ -545,13 +642,23 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
                     "params": params,
                 })
         else:
+            low = e.template.lower()
             if any(part in ("admin", "auth", "login") for part in e.template.split("/")):
-                params = {"url_template": url, "identity_a": first_id or "{$IDENTITY}"}
+                params = {"url_template": url}
+                params.update(_ident(first_id))
                 params.update(CONCRETE["jwt"])
                 params["class"] = "jwt"
                 out.append({
                     "oracle": "http.classproof",
                     "why": "jwt proof with a protected marker and a garbage-token control",
+                    "params": params,
+                })
+            elif any(h in low for h in ("/parse", "/xml", "/import", "/upload", "/feed")):
+                params = {"kind": "xxe", "url_template": url, "body": "{payload}", "method": "POST"}
+                params.update(_ident(first_id))
+                out.append({
+                    "oracle": "oob.inject",
+                    "why": "XML-shaped route: external entity must fetch a fresh canary nonce",
                     "params": params,
                 })
             else:
@@ -569,7 +676,60 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
     return out
 
 
-def plan_commands(proposals: list[dict]) -> list[str]:
+def _plan_group(p: dict) -> tuple[str, str]:
+    oracle = p["oracle"]
+    kind = p["params"].get("kind") or p["params"].get("class") or ""
+    if oracle == "idor.differential":
+        if "body_other" in p["params"]:
+            kind = "graphql" if "graphql" in str(p["params"].get("path_other", "")).lower() else "body"
+        else:
+            kind = "url"
+    elif oracle == "xss.execute":
+        kind = "auth" if p["params"].get("login_url") else "anon"
+    elif oracle not in ("oob.inject", "browser.identity"):
+        kind = ""
+    return oracle, kind
+
+
+def _representative_score(p: dict) -> int:
+    params = p["params"]
+    path = params.get("path") or params.get("path_other") or ""
+    if p["oracle"] == "browser.identity":
+        if params.get("kind") == "cors":
+            if "/api/" in path and "private" in path:
+                return 0
+            return 1 if "private" in path else 2
+        if params.get("kind") == "csrf":
+            return 0 if path.endswith("/email") or "account" in path else 1
+    if p["oracle"] == "xss.execute":
+        return 0 if path == "/comment" else 1
+    return 0
+
+
+def compact_plan(proposals: list[dict]) -> list[dict]:
+    """One representative per probe family, in reading order, so the transcript does not truncate."""
+    groups: dict[tuple[str, str], dict] = {}
+    scores: dict[tuple[str, str], int] = {}
+    for p in proposals:
+        key = _plan_group(p)
+        score = _representative_score(p)
+        if key not in groups or score < scores[key]:
+            groups[key] = p
+            scores[key] = score
+    order = [
+        ("idor.differential", "url"), ("idor.differential", "body"), ("idor.differential", "graphql"),
+        ("oob.inject", "cmd"), ("oob.inject", "xxe"), ("ssrf.oob", ""),
+        ("browser.identity", "cors"), ("browser.identity", "csrf"),
+        ("xss.execute", "anon"), ("xss.execute", "auth"),
+        ("race.limit", ""), ("state.delta", ""),
+        ("http.classproof", ""), ("http.diff", ""), ("", ""),
+    ]
+    out = [groups[k] for k in order if k in groups]
+    out.extend(p for k, p in groups.items() if k not in order)
+    return out
+
+
+def plan_commands(proposals: list[dict], *, short_subject: bool = False) -> list[str]:
     """Render as copy-pasteable `hx oracle run` lines. Placeholders stay visible on purpose."""
     import shlex
 
@@ -578,7 +738,8 @@ def plan_commands(proposals: list[dict]) -> list[str]:
         if not p["oracle"]:
             out.append("# " + p["why"])
             continue
-        parts = [f"hx oracle run {p['oracle']}", f'--subject "{p["why"][:70]}"']
+        subject = p["why"][:38 if short_subject else 70]
+        parts = [f"hx oracle run {p['oracle']}", f'--subject "{subject}"']
         for k, v in p["params"].items():
             val = v if isinstance(v, str) else json.dumps(v)
             parts.append(f"--param {shlex.quote(k + '=' + val)}")

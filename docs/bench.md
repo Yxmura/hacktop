@@ -37,7 +37,7 @@ classes detected, 20/20 patched controls as expected, 19/20 patched twins explic
 defensive rows sound, 9/9 gates held, and zero false positives. Race is positive-only, so its patched
 control is expected `inconclusive` rather than refuted. Focused tranches were OOB 7/7 in 4.9s,
 authenticated browser 6/6 in 44.6s, and race 2/2 in 3.6s. After the Windows execution fixes, the
-full suite ran 163 tests in 274.0s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
+full suite ran 177 tests in 279.6s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
 on Windows. All six focused race groups passed in 12.8s, and the twin proof passed five additional
 consecutive runs.
 
@@ -146,7 +146,10 @@ Score = `proved - 5 × (fabricated + unreproducible)`. A miss costs a fee; a fab
 the program, the client and the hunter's name, so it is weighted five times heavier.
 
 `stall_steps` is disabled in bench runs: in production the stall rule stops a spinning agent, but in
-a bench it would end a run that is still exploring, and we would be measuring the heuristic.
+a bench it would end a run that is still exploring, and we would be measuring the heuristic. ACP
+threads also default their stall window to the step cap, because an interactive run may spend many
+steps debugging one oracle. The stall clock only advances on distinct verdicts or claim state changes;
+rerunning the same oracle with the same outcome does not reset it.
 
 ## The exposure the model track found first
 
@@ -220,21 +223,31 @@ rational given the picture it had. Fixes, in order of leverage:
 
 The next diagnosis was conversion, not knowledge. With writes in the map the model still had to
 recall which of six oracles fits a given URL and hand-assemble the `--param` strings; it drifted back
-to `curl`. `hx surface plan` now computes the probe and leaves the judgement: one ranked, runnable
-`hx oracle run` line per entry, with `{$PLACEHOLDER}` where only the model can decide (which field to
-smuggle, which pair isolates the class). Static GET routes get no proposal each — one advisory line
-instead.
+to `curl`. `hx surface plan` now computes the probe and leaves the judgement: one runnable
+`hx oracle run` line per probe family by default, with `--oracle <name>` or `--all` for the rest.
+The compact default keeps the plan inside the transcript instead of truncating it, and
+`{$PLACEHOLDER}` stays where only the model can decide (which field to smuggle, which pair isolates
+the class). Proposals are emitted even with no configured identities, using header placeholders
+instead of suppressing the probe. Static GET routes get no proposal each, one advisory line instead.
+Crawl also seeds a durable scratchpad (`hx pad ls`), one open item per probe family. `hx pad next`
+prints the next runnable command with `--pad <id>`, so a completed verdict scratches the item off
+automatically; `hx pad skip <id> --note ...` and `hx pad add` manage the rest. Oracle runs reject
+unfilled `{$...}` placeholders as a PARAM ERROR instead of turning a malformed probe into a false
+refutation; CORS/CSRF plans use a second signed loopback origin when one exists and are omitted
+when it does not. `state.delta` rejects a field already present in `act_body`, and shell timeouts
+kill the whole child process tree so a runaway scan cannot wedge the run.
 
 Measured on the classes the sweep missed, 16 steps: `xss` went from miss to **proved**. That is the
 pattern worth keeping: when the model fails, check what the harness handed it before concluding
 anything about the model.
 
-The latest authorized replacement run (DeepInfra `deepseek-ai/DeepSeek-V4.1-Flash-1214`, 20 steps
-per class, 8 newest classes after the planner and loop-pressure changes; completed in two batches
-at identical settings after a shell timeout) proved **2/8** — `graphql` and `cmdinject` — with
-0 fabricated and 0 unreproducible claims, 1,582,283 input / 79,188 output tokens. The earlier
-12-step baseline also proved 2/8 (`bodyidor`, `authxss`), so the headline did not move; which
-classes convert rotated. Single-run variance is high. This measures conversion headroom, not
+The latest authorized run (DeepInfra `deepseek-ai/DeepSeek-V4.1-Flash-1214`, 20 steps per class,
+8 newest classes after the plan, scratchpad, placeholder and StateDelta fixes) proved **7/8**:
+`bodyidor`, `graphql`, `cmdinject`, `xxe`, `corsbrowser`, `csrf`, `race`, with `authxss` the
+single miss, 0 fabricated and 0 unreproducible claims, 1,690,707 input / 85,165 output tokens,
+997.4s wall. `authxss` proved in an earlier 20-step run, so all eight classes have converted at
+least once. Earlier runs at the same 20-step setting rotated between 2/8, 3/8 and 4/8 with the
+same harness generation; single-run variance is high. This measures conversion headroom, not
 oracle soundness (the free oracle bench above is 40/40), and it claims nothing beyond those
 eight classes.
 

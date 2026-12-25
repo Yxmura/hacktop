@@ -380,6 +380,7 @@ fetch(target,{{credentials:'include'}}).then(async r=>{{
                     "<a href=/api/config>config</a> <a href='/reset?email=alice@lab.invalid'>reset</a> "
                     "<a href=/page>page</a> <a href=/admin>admin</a> <a href=/version>version</a> "
                     "<a href='/ping?host=localhost'>ping</a> <a href=/parse>xml parse</a> "
+                    "<a href=/api/private>api private</a> <a href=/csrf-state>csrf state</a> "
                     "<a href=/private>private</a> <a href=/public>public</a> "
                     "<a href='/login?as=alice&next=/private'>login</a> "
                     "<a href='/coupon/0123456789abcdef'>coupon</a>"

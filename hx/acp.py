@@ -40,12 +40,14 @@ class _Cancelled(Exception):
 
 class AcpServer:
     def __init__(self, in_stream=None, out_stream=None, provider_factory=None,
-                 max_steps: int | None = None, max_minutes: float = 30.0):
+                 max_steps: int | None = None, max_minutes: float = 30.0,
+                 stall_steps: int | None = None):
         self.in_stream = in_stream or sys.stdin
         self.out_stream = out_stream or sys.stdout
         self.provider_factory = provider_factory or (lambda: build())
         self.max_steps = max_steps
         self.max_minutes = max_minutes
+        self.stall_steps = stall_steps
         self.sessions: dict[str, dict] = {}
         self.cancel_events: dict[str, threading.Event] = {}
         self.out_lock = threading.Lock()
@@ -299,9 +301,14 @@ class AcpServer:
             work, root = self._target_workdir(host, port)
             scope_path = os.path.join(root, "scope.json")
             doc = default_scope_doc(host, port)
+            extra_origin = None
+            if host in ("127.0.0.1", "localhost", "::1"):
+                extra_origin = "127.0.0.1" if host == "localhost" else "localhost"
+                doc["targets"].append({"host": extra_origin, "port": port, "paths": ["/*"], "methods": ["*"]})
             Scope(doc, scope_path).save(scope_path)
             session.update(cwd=work, root=root, target=parsed_target, auto=True)
-            self.message(session_id, f"Created signed scope for {host}:{port} at {scope_path}. "
+            second = f" (plus {extra_origin} for cross-origin browser proofs)" if extra_origin else ""
+            self.message(session_id, f"Created signed scope for {host}:{port}{second} at {scope_path}. "
                                      f"Working in {work}.", "scope")
         try:
             provider = self.provider_factory()
@@ -350,6 +357,9 @@ class AcpServer:
                 provider=provider,
                 max_steps=cap,
                 max_minutes=self.max_minutes,
+                # An interactive thread is bounded by its step cap. A short quiet window would
+                # kill a long run that is still debugging or collecting a control.
+                stall_steps=self.stall_steps if self.stall_steps is not None else cap,
                 cwd=session["cwd"],
                 on_step=on_step,
                 on_tool_result=on_tool_result,
@@ -402,12 +412,14 @@ def print_t3_config(provider: str = "", model: str = "") -> None:
 
 
 def serve(provider_name: str | None = None, model: str = "", max_steps: int | None = None,
-          max_minutes: float = 30.0, in_stream=None, out_stream=None) -> int:
+          max_minutes: float = 30.0, stall_steps: int | None = None,
+          in_stream=None, out_stream=None) -> int:
     server = AcpServer(
         in_stream=in_stream,
         out_stream=out_stream,
         provider_factory=lambda: build(provider_name, model or None),
         max_steps=max_steps,
         max_minutes=max_minutes,
+        stall_steps=stall_steps,
     )
     return server.serve()

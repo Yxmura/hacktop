@@ -35,7 +35,7 @@ def run_agent(
     env_extra: dict | None = None,
     cwd: str = ".",
     canary=None,
-    timeout: float = 180.0,
+    timeout: float = 120.0,
     on_step=None,
     surface=None,
     on_tool_result=None,
@@ -76,9 +76,20 @@ def run_agent(
         seen_cmds.add(shape)
         return "[" + " | ".join(parts) + "]"
 
-    def progress() -> int:
-        results = sum(1 for e in evidence.events() if e["type"] == "oracle.result")
-        return results + len(ledger.all())
+    def progress() -> set:
+        """Distinct verdict/claim states seen so far.
+
+        A repeated oracle call with the same finding and outcome is not progress; a new verdict,
+        a new finding key or a claim advancing to proven is.
+        """
+        marks = set()
+        for e in evidence.events():
+            if e["type"] == "oracle.result":
+                marks.add(("verdict", e.get("oracle"), e.get("status"), e.get("grade"),
+                           e.get("finding_key"), e.get("reason")))
+        for c in ledger.all():
+            marks.add(("claim", c.get("id"), c.get("status")))
+        return marks
 
     seen = progress()
     effective_max = max_steps
@@ -160,7 +171,7 @@ def run_agent(
         if max_usd and cost > max_usd:
             stop_reason = "budget"
             break
-        if step - last_progress >= stall_steps:
+        if stall_steps > 0 and step - last_progress >= stall_steps:
             stop_reason = "no_progress"
             break
 

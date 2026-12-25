@@ -9,15 +9,21 @@ from __future__ import annotations
 from . import oracles
 
 OFFENSE_STEPS = """1. Read `hx scope show`; run `hx surface crawl <base-url>` anonymously and with each
-   `--identity <label>`. `hx surface plan` prints likely probes; parameterless static GETs collapse
-   into one advisory. Fill `{$PLACEHOLDER}`s, never guess routes/params. Claim with
-   `hx surface claim <key>`; mark `hx surface tested <key>` after a verdict. Choose work from
-   `hx surface ls --untested` and `hx surface writes`.
+   `--identity <label>`. Crawl seeds the scratchpad. Repeat `hx pad next`: fill every `{$...}`
+   placeholder in the printed `hx oracle run ... --pad <id>` command, run it, and the item is
+   scratched off automatically. Use `hx pad skip <id> --note <reason>` when a probe does not fit,
+   `hx pad ls` to see remaining work, and `hx pad add <text>` for extra checks. `hx surface plan`
+   prints all runnable probe lines (one per family by default; `--oracle <name>` or `--all` for
+   more); execute them first, in order. Do not spend steps on manual curl recon before testing the
+   plan; one oracle verdict beats ten curls; parameterless static GETs collapse into one advisory.
+   Never guess routes/params. Claim with `hx surface claim <key>`; mark `hx surface tested <key>`
+   after a verdict. Choose further work from `hx surface ls --untested` and `hx surface writes`.
 2. Use one claim path: `hx oracle run <name> --subject "<claim>" --predicate "<predicate>"
    --param k=v ...` creates and attaches; or `hx claim add` then `--claim <id>`, never both. Use the
    cheapest oracle that can accept OR refute.
 3. Test writes too: add returned sensitive fields (`role`, `price`, `credit`, `verified`) to writes;
-   let `state.delta` compare the no-field control.
+   let `state.delta` compare the no-field control. Put only normal fields in `act_body`; the oracle
+   adds the smuggled field and rejects a field already in `act_body`.
 4. Pivot on evidence, not sunk cost: after about five calls without a new verdict, change
    hypothesis/branch; never repeat an equivalent probe.
 5. Stop when no untested route or discriminating hypothesis remains. Report proven IDs, refuted /

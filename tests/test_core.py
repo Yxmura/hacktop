@@ -750,6 +750,8 @@ class OracleIntegrationTest(unittest.TestCase):
                 {"kind": "cmd", "url_template": self.vuln.base + "/ping?host={payload}", "payload_template": "$(curl {canary})"},
                 {"kind": "xxe", "url_template": self.vuln.base + "/parse", "payload_template": "<root>{nonce}</root>"},
                 {"kind": "xxe", "url_template": self.vuln.base + "/parse", "payload_template": "<root>&hx;</root>"},
+                {"kind": "xxe", "url_template": self.vuln.base + "/parse",
+                 "body": '<!DOCTYPE r [<!ENTITY e SYSTEM "{payload}">]><r>&e;</r>'},
                 {"kind": "cmd", "url_template": self.vuln.base + "/ping?host=fixed"},
                 {"kind": "other", "url_template": self.vuln.base + "/ping?host={payload}"},
             )
@@ -1235,6 +1237,20 @@ class ExecTest(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)  # pipeline grandchildren may linger briefly on Windows
 
+    def test_timeout_kills_the_whole_command_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = make_scope(tmp, 9999)
+            ev = Evidence(tmp)
+            started = __import__("time").time()
+            res = run_bash(
+                'python3 -c "import subprocess; subprocess.run([\'python3\', \'-c\', \'import time; time.sleep(30)\'])"',
+                scope=scope, evidence=ev, cwd=tmp, timeout=1.0,
+            )
+            elapsed = __import__("time").time() - started
+            self.assertEqual(res["exit_code"], 124, res["output"])
+            self.assertIn("timeout after 1.0s", res["output"])
+            self.assertLess(elapsed, 15, "a surviving child must not keep the shell pipes open")
+
     def test_scope_denies_before_execution(self):
         with tempfile.TemporaryDirectory() as tmp:
             scope = make_scope(tmp, 9999)
@@ -1542,6 +1558,47 @@ class SurfaceTest(unittest.TestCase):
             entry = next(e for e in authenticated.all() if e.template == "/account")
             self.assertEqual(entry.identities, ["alice", "bob"])
 
+    def test_crawl_auto_seeds_the_scratchpad(self):
+        from hx.cli import main
+        from hx.pad import Pad
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, ".hx")
+            make_scope(root, self.lab.port)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--root", root, "surface", "crawl", self.lab.base]), 0)
+            result = json.loads(out.getvalue())
+            self.assertIn("scratchpad", result)
+            items = Pad(os.path.join(root, "pad.jsonl")).all()
+            self.assertTrue(items, "crawl seeds open probes for the model to scratch off")
+            self.assertTrue(all(item["status"] == "open" for item in items))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--root", root, "pad"]), 0)
+            self.assertIn("[ ] p1", out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--root", root, "pad", "next"]), 0)
+            nxt = out.getvalue()
+            self.assertIn("next: p1", nxt)
+            self.assertIn("run: hx oracle run", nxt)
+            self.assertIn("--pad p1", nxt)
+            item = Pad(os.path.join(root, "pad.jsonl")).add("manual auto-scratch probe")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main([
+                    "--root", root, "oracle", "run", "idor.differential", "--pad", item["id"],
+                    "--stability", "1",
+                    "--param", f"base={self.lab.base}", "--param", "path_other=/profile/bob",
+                    "--param", "path_own=/profile/alice", "--param", "path_missing=/profile/nobody",
+                    "--param", 'headers_a={"Cookie":"sid=alice"}',
+                    "--param", 'headers_b={"Cookie":"sid=bob"}',
+                ])
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertIn(f"pad {item['id']} -> done", out.getvalue())
+            self.assertEqual(Pad(os.path.join(root, "pad.jsonl")).get(item["id"])["status"], "done")
+
     def test_crawl_respects_scope(self):
         from hx.scope import Scope, default_scope_doc
 
@@ -1768,6 +1825,85 @@ class PlanTest(unittest.TestCase):
         auth_xss = [p for p in by_oracle["xss.execute"] if "login_url" in p["params"]]
         self.assertTrue(auth_xss, "identity-discovered write gets the authenticated XSS variant")
 
+    def test_plan_without_identities_still_proposes_body_auth_xss_and_xxe(self):
+        from hx.surface import Entry, _plan_group, compact_plan, plan
+
+        entries = [
+            Entry(key="root", scheme="http", host="h", port=8000, method="GET", template="/", params=[]),
+            Entry(key="priv", scheme="http", host="h", port=8000, method="GET", template="/private", params=[]),
+            Entry(key="api-priv", scheme="http", host="h", port=8000, method="GET", template="/api/private", params=[]),
+            Entry(key="me", scheme="http", host="h", port=8000, method="GET", template="/me", params=[]),
+            Entry(key="login", scheme="http", host="h", port=8000, method="GET", template="/login", params=["as", "next"]),
+            Entry(key="body", scheme="http", host="h", port=8000, method="POST", template="/api/profile", params=["id"]),
+            Entry(key="csrf", scheme="http", host="h", port=8000, method="POST", template="/account/email", params=["email"]),
+            Entry(key="comment", scheme="http", host="h", port=8000, method="POST", template="/comment", params=["comment"]),
+            Entry(key="parse", scheme="http", host="h", port=8000, method="GET", template="/parse", params=[]),
+            Entry(key="race", scheme="http", host="h", port=8000, method="POST", template="/coupon/{id}/redeem",
+                  params=["mode", "token"]),
+        ]
+        proposals = plan(entries, identities=[])
+        idor = [p for p in proposals if p["oracle"] == "idor.differential" and "body_other" in p["params"]]
+        self.assertTrue(idor, "body IDOR must not be suppressed by missing scope identities")
+        self.assertEqual(idor[0]["params"]["headers_a"], "{$HEADERS_A}")
+        self.assertNotIn("identity_a", idor[0]["params"])
+
+        browser = [p for p in proposals if p["oracle"] == "browser.identity"]
+        cors = next(p for p in browser if p["params"]["kind"] == "cors" and p["params"]["path"] == "/api/private")
+        csrf = next(p for p in browser if p["params"]["kind"] == "csrf" and p["params"]["path"] == "/account/email")
+        self.assertEqual(cors["params"]["headers_a"], "{$HEADERS_A}")
+        self.assertEqual(csrf["params"]["headers_a"], "{$HEADERS_A}")
+        self.assertEqual(csrf["params"]["read_path"], "/me")
+        self.assertEqual(csrf["params"]["value_path"], "email")
+
+        xxe = next(p for p in proposals if p["oracle"] == "oob.inject" and p["params"]["kind"] == "xxe")
+        self.assertEqual(xxe["params"]["url_template"], "http://h:8000/parse")
+        self.assertEqual(xxe["params"]["body"], "{payload}")
+        self.assertEqual(xxe["params"]["method"], "POST")
+
+        xss = [p for p in proposals if p["oracle"] == "xss.execute" and p["params"]["path"] == "/comment"]
+        anon = next(p for p in xss if "login_url" not in p["params"])
+        auth = next(p for p in xss if "login_url" in p["params"])
+        self.assertEqual(anon["params"]["view_path"], "/")
+        self.assertEqual(auth["params"]["view_path"], "/private")
+        self.assertIn("{$USERNAME}", auth["params"]["login_url"])
+        self.assertIn("{next}", auth["params"]["login_url"])
+        self.assertEqual(auth["params"]["headers_a"], "{$HEADERS_A}")
+
+        race = next(p for p in proposals if p["oracle"] == "race.limit")
+        self.assertEqual(race["params"]["mode_param"], "mode")
+        self.assertNotIn("identity_a", race["params"], "no configured identity must not invent one")
+
+        compact = compact_plan(proposals)
+        families = [_plan_group(p) for p in compact]
+        self.assertEqual(len(families), len(set(families)), "compact plan shows one representative per family")
+
+    def test_plan_fills_second_origin_when_scope_has_another_target(self):
+        from hx.surface import Entry, plan
+
+        entries = [
+            Entry(key="a", scheme="http", host="h", port=8000, method="GET", template="/api/private", params=[]),
+            Entry(key="b", scheme="http", host="h", port=8000, method="POST", template="/account/email", params=["email"]),
+        ]
+        proposals = plan(entries, [], {("h", 8000): "http://localhost:8000"})
+        browser = [p for p in proposals if p["oracle"] == "browser.identity"]
+        self.assertEqual(len(browser), 2)
+        for p in browser:
+            self.assertTrue(p["params"]["attack_url"].startswith("http://localhost:8000/attack"), p["params"])
+            self.assertNotIn("{$SECOND_ORIGIN}", p["params"]["attack_url"])
+
+    def test_plan_omits_cross_origin_probes_without_a_second_signed_origin(self):
+        from hx.surface import Entry, plan
+
+        entries = [
+            Entry(key="a", scheme="http", host="h", port=8000, method="GET", template="/api/private", params=[]),
+            Entry(key="b", scheme="http", host="h", port=8000, method="POST", template="/account/email", params=["email"]),
+        ]
+        self.assertEqual([p for p in plan(entries, [], {}) if p["oracle"] == "browser.identity"], [],
+                         "cross-origin probes cannot run without a second signed origin")
+        with_origin = [p for p in plan(entries, [], {("h", 8000): "http://localhost:8000"})
+                       if p["oracle"] == "browser.identity"]
+        self.assertEqual(len(with_origin), 2)
+
     def test_plan_needs_no_read_endpoint_to_propose_an_injection_probe(self):
         from hx.surface import Entry, plan
 
@@ -1775,6 +1911,65 @@ class PlanTest(unittest.TestCase):
         names = [p["oracle"] for p in plan(entries, identities=["alice"])]
         self.assertIn("xss.execute", names)
         self.assertNotIn("state.delta", names, "state.delta without a read endpoint cannot be answered")
+
+
+class PadTest(unittest.TestCase):
+    """The durable checklist: add, scratch off, skip, reopen, seed from the plan."""
+
+    def test_pad_lifecycle_and_render(self):
+        from hx.pad import Pad, render
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pad = Pad(os.path.join(tmp, "pad.jsonl"))
+            first = pad.add("GET /api/private CORS", key="cors")
+            second = pad.add("POST /comment XSS", key="xss")
+            self.assertEqual((first["id"], second["id"]), ("p1", "p2"))
+            self.assertEqual(pad.add("duplicate", key="cors")["id"], "p1", "seed/add dedupes by key")
+            self.assertEqual(render(pad.all()).count("[ ]"), 2)
+            from hx.pad import render_next
+
+            self.assertIn("manual item", render_next(pad.next_open()))
+            done = pad.update("p1", status="done", note="proven clm_1")
+            self.assertEqual(done["status"], "done")
+            skipped = pad.update("p2", status="skipped", note="patched")
+            self.assertEqual(skipped["status"], "skipped")
+            text = render(pad.all())
+            self.assertIn("[x] p1", text)
+            self.assertIn("[-] p2", text)
+            self.assertIn("0 open, 1 done, 1 skipped", text)
+            self.assertEqual(pad.update("p1", status="open")["status"], "open")
+            self.assertEqual(pad.update("p1", note="rechecked")["note"], "rechecked")
+            self.assertIsNone(pad.update("missing", status="done"))
+
+    def test_pad_seed_from_plan_compact_then_all(self):
+        from hx.pad import Pad
+        from hx.surface import Entry, compact_plan, plan
+
+        entries = [
+            Entry(key="a", scheme="http", host="h", port=8000, method="GET", template="/profile/{id}", params=[]),
+            Entry(key="b", scheme="http", host="h", port=8000, method="POST", template="/comment", params=["comment"]),
+            Entry(key="c", scheme="http", host="h", port=8000, method="GET", template="/api/private", params=[]),
+            Entry(key="d", scheme="http", host="h", port=8000, method="GET", template="/parse", params=[]),
+            Entry(key="e", scheme="http", host="h", port=8000, method="GET", template="/search", params=["q"]),
+            Entry(key="f", scheme="http", host="h", port=8000, method="POST", template="/feedback", params=["comment"]),
+        ]
+        proposals = plan(entries, [])
+        expected_compact = [p for p in compact_plan(proposals) if p["oracle"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            pad = Pad(os.path.join(tmp, "pad.jsonl"))
+            added, total = pad.seed(proposals, compact=True)
+            self.assertEqual(added, len(expected_compact))
+            self.assertEqual(total, added)
+            first = pad.next_open()
+            self.assertIn("hx oracle run", first["command"])
+            from hx.pad import render_next
+
+            self.assertIn(f"--pad {first['id']}", render_next(first))
+            self.assertEqual(pad.seed(proposals, compact=True), (0, total), "second seed is a no-op")
+            added_all, total_all = pad.seed(proposals, compact=False)
+            self.assertGreater(added_all, 0)
+            self.assertEqual(total_all, total + added_all)
+            self.assertTrue(all(item["status"] == "open" for item in pad.all()))
 
 
 class PromptTest(unittest.TestCase):
@@ -1901,7 +2096,7 @@ class EgressProxyTest(unittest.TestCase):
 class AcpTest(unittest.TestCase):
     """ACP over stdio: initialize, session/new, session/prompt, cancel."""
 
-    def _run_acp(self, lines, script, with_scope=True, tmp=None):
+    def _run_acp(self, lines, script, with_scope=True, tmp=None, **server_kwargs):
         from hx.acp import AcpServer
 
         tmp = tmp or tempfile.mkdtemp()
@@ -1916,7 +2111,7 @@ class AcpTest(unittest.TestCase):
         out = io.StringIO()
         stub = StubProvider(script)
         self._last_stub = stub
-        server = AcpServer(in_stream=text_in, out_stream=out, provider_factory=lambda: stub)
+        server = AcpServer(in_stream=text_in, out_stream=out, provider_factory=lambda: stub, **server_kwargs)
         self.assertEqual(server.serve(), 0)
         return [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
 
@@ -1987,6 +2182,22 @@ class AcpTest(unittest.TestCase):
         self.assertIn("Previous thread history:", second_user)
         self.assertIn("first task", second_user, "resumed model sees prior turns, not just the UI replay")
 
+    def test_acp_quiet_run_is_bounded_by_step_cap_not_short_stall(self):
+        script = [Resp("", [ToolCall(f"c{i}", "bash", {"cmd": "true"})], {"in": 1, "out": 1})
+                  for i in range(12)] + [Resp("done", [], {"in": 1, "out": 1})]
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "keep going"}]}},
+        ], script, max_steps=12)
+        by_id = {m.get("id"): m for m in msgs if "id" in m}
+        self.assertEqual(by_id[3]["result"], {"stopReason": "max_turn_requests"})
+        summary = next(m["params"]["update"]["content"]["text"] for m in msgs
+                       if m.get("method") == "session/update"
+                       and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+                       and "stop=" in m["params"]["update"]["content"]["text"])
+        self.assertIn("stop=max_steps", summary)
+        self.assertIn("steps=12", summary, "ACP defaults stall_steps to the step cap")
+
     def test_acp_print_t3_config_lists_command_rows(self):
         from hx.acp import print_t3_config
 
@@ -2034,6 +2245,14 @@ class AcpTest(unittest.TestCase):
                         "auto-scoped sessions work in a distinct temp dir per target")
         self.assertFalse(os.path.exists(os.path.join(self._last_tmp, ".hx", "scope.json")),
                          "client cwd stays clean; scope lives in the temp workdir")
+        from hx.scope import Scope
+
+        msg = next(t for t in texts if "Created signed scope" in t)
+        scope_path = msg.split(" at ", 1)[1].split(". Working in ", 1)[0]
+        scope = Scope.load(scope_path)
+        hosts = {t.host for t in scope.targets}
+        self.assertEqual(hosts, {"127.0.0.1", "localhost"},
+                         "loopback auto-scope includes a second origin for CORS/CSRF proofs")
 
     def test_acp_auto_session_switches_workdir_on_new_target(self):
         script = [Resp("a", [ToolCall("c1", "bash", {"cmd": "echo one"})], {"in": 1, "out": 1}),
@@ -2083,6 +2302,71 @@ class CliTest(unittest.TestCase):
             os.environ.pop("HX_MAX_STEPS", None)
             if saved is not None:
                 os.environ["HX_MAX_STEPS"] = saved
+
+    def test_surface_plan_is_compact_by_default_and_all_or_oracle_expand(self):
+        from hx.cli import main
+        from hx.surface import Surface
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, ".hx")
+            make_scope(root, 9999)
+            surface = Surface(os.path.join(root, "surface.jsonl"))
+            surface.add("http://127.0.0.1:9999/profile/alice")
+            surface.add("http://127.0.0.1:9999/comment", method="POST", fields=["comment"])
+            surface.add("http://127.0.0.1:9999/api/profile", method="POST", fields=["id"])
+            surface.add("http://127.0.0.1:9999/parse")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--root", root, "surface", "plan"]), 0)
+            compact = out.getvalue()
+            self.assertIn("top ", compact)
+            self.assertIn("--oracle", compact)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--root", root, "surface", "plan", "--all"]), 0)
+            full = out.getvalue()
+            self.assertGreater(len(full.splitlines()), len(compact.splitlines()))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--root", root, "surface", "plan", "--oracle", "xss.execute"]), 0)
+            one = out.getvalue()
+            self.assertIn("xss.execute", one)
+            self.assertNotIn("idor.differential", one)
+
+    def test_oracle_json_file_dev_null_is_empty_and_bad_file_is_a_clean_error(self):
+        from hx.cli import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = {k: os.environ.pop(k, None) for k in ("HX_ROOT", "HX_RUN", "HX_SIGNING_KEY")}
+            os.environ["HX_ROOT"] = os.path.join(tmp, ".hx")
+            try:
+                make_scope(os.environ["HX_ROOT"], 9999)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = main(["--root", os.environ["HX_ROOT"], "oracle", "run", "idor.differential",
+                                 "--validate", "--json-file", "/dev/null",
+                                 "--param", "base=http://127.0.0.1:9999", "--param", "path_other=/x"])
+                self.assertEqual(code, 0, err.getvalue())
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = main(["--root", os.environ["HX_ROOT"], "oracle", "run", "idor.differential",
+                                 "--validate", "--json-file", os.path.join(tmp, "missing.json")])
+                self.assertEqual(code, 2)
+                self.assertIn("PARAM ERROR", err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = main(["--root", os.environ["HX_ROOT"], "oracle", "run", "idor.differential",
+                                 "--validate", "--param", "base=http://127.0.0.1:9999",
+                                 "--param", "path_other=/x", "--param", "headers_a={$HEADERS_A}"])
+                self.assertEqual(code, 2)
+                self.assertIn("unfilled placeholders", err.getvalue())
+                self.assertIn("HEADERS_A", err.getvalue())
+            finally:
+                for k, v in saved.items():
+                    os.environ.pop(k, None)
+                    if v is not None:
+                        os.environ[k] = v
 
     def test_config_command_persists_max_steps(self):
         from hx.cli import _max_steps, build_parser, main
@@ -2287,6 +2571,22 @@ class StateDeltaTest(unittest.TestCase):
                 _, v = oracles.get("state.delta").run(self._ctx(lab, tmp), params, stability=1)
                 self.assertEqual(v.status, "inconclusive", v.reason)
                 self.assertIn("not attributable", v.reason)
+        finally:
+            lab.stop()
+
+    def test_a_field_already_in_act_body_is_a_param_error_not_a_finding(self):
+        lab = LabServer().start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                params = self._params(lab) | {
+                    "field": "email",
+                    "act_body": {"email": "hx-admin@lab.invalid", "display_name": "x"},
+                    "control_body": {"display_name": "x"},
+                }
+                with self.assertRaisesRegex(ValueError, "already in act_body"):
+                    oracles.get("state.delta").run(self._ctx(lab, tmp), params, stability=1)
+                key = oracles.get("state.delta").finding_key(self._params(lab))
+                self.assertEqual(key, f"state|127.0.0.1:{lab.port}|/profile/update|role")
         finally:
             lab.stop()
 
@@ -2715,6 +3015,51 @@ class HarnessGuardTest(unittest.TestCase):
             self.assertEqual(out["stop"], "no_progress")
             self.assertLess(out["steps"], 20)
             self.assertIn("wall_s", out)
+
+    def test_repeated_identical_verdict_does_not_reset_stall_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = make_scope(tmp, 9999)
+            ev = Evidence(tmp)
+            ledger = Ledger(os.path.join(tmp, "ledger.jsonl"))
+            script = [Resp("", [ToolCall(f"c{i}", "bash", {"cmd": "true"})], {"in": 1, "out": 1}) for i in range(20)]
+
+            def same_verdict(step, call, result):
+                ev.emit("oracle.result", oracle="xss.execute", status="inconclusive", grade="B",
+                        finding_key="xss|h|/p", reason="still the same browser timeout")
+
+            out = run_agent("spin", scope=scope, evidence=ev, ledger=ledger,
+                            provider=StubProvider(script), cwd=tmp, max_steps=20,
+                            stall_steps=4, on_tool_result=same_verdict)
+            self.assertEqual(out["stop"], "no_progress")
+            self.assertLessEqual(out["steps"], 6, "a repeated oracle result is not new progress")
+
+    def test_new_verdict_or_claim_progress_resets_stall_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = make_scope(tmp, 9999)
+            ev = Evidence(tmp)
+            ledger = Ledger(os.path.join(tmp, "ledger.jsonl"))
+            script = [Resp("", [ToolCall(f"c{i}", "bash", {"cmd": "true"})], {"in": 1, "out": 1}) for i in range(12)]
+
+            def new_verdict(step, call, result):
+                ev.emit("oracle.result", oracle="idor.differential", status="proven", grade="A",
+                        finding_key=f"idor|h|/obj/{step}", reason="different finding each step")
+
+            out = run_agent("productive", scope=scope, evidence=ev, ledger=ledger,
+                            provider=StubProvider(script), cwd=tmp, max_steps=8,
+                            stall_steps=3, on_tool_result=new_verdict)
+            self.assertEqual(out["stop"], "max_steps")
+            self.assertEqual(out["steps"], 8, "distinct verdicts keep the run alive past the stall window")
+
+    def test_zero_stall_steps_disables_the_heuristic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = make_scope(tmp, 9999)
+            ev = Evidence(tmp)
+            ledger = Ledger(os.path.join(tmp, "ledger.jsonl"))
+            script = [Resp("", [ToolCall(f"c{i}", "bash", {"cmd": "true"})], {"in": 1, "out": 1}) for i in range(10)]
+            out = run_agent("quiet", scope=scope, evidence=ev, ledger=ledger,
+                            provider=StubProvider(script), cwd=tmp, max_steps=6, stall_steps=0)
+            self.assertEqual(out["stop"], "max_steps")
+            self.assertEqual(out["steps"], 6)
 
     def test_unusable_tool_argument_teaches_instead_of_running_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:

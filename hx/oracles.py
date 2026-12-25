@@ -1070,6 +1070,11 @@ class OobInject(Oracle):
             body_template = "{payload}"
         if body_template is not None and not isinstance(body_template, str):
             raise ValueError("oob.inject body must be a string template containing {payload}")
+        if kind == "xxe" and body_template is not None and body_template.strip() != "{payload}":
+            raise ValueError(
+                "xxe body must be exactly '{payload}' (or omit body); payload_template already supplies "
+                "the full XML document"
+            )
         if "{payload}" not in template and not (body_template and "{payload}" in body_template):
             raise ValueError("url_template or body must contain {payload} so the probe reaches the target")
         nonce, control_nonce = rand_hex(8), rand_hex(8)
@@ -1844,6 +1849,10 @@ class StateDelta(Oracle):
     requires = ("read_url", "act_url", "field")
     optional = ("act_method", "act_body", "control_body", "identity_a", "headers_a", "repeats")
 
+    def finding_key(self, p: dict) -> str:
+        key = super().finding_key({"url_template": p.get("act_url") or ""})
+        return f"{key}|{p.get('field', '')}" if key else ""
+
     def _read(self, ctx: Ctx, url: str, ident: dict | None) -> dict:
         res = ctx.fetch(url, "GET", ident, follow=True)
         try:
@@ -1856,7 +1865,14 @@ class StateDelta(Oracle):
         ident = ctx.resolve_identity(p, "a") or {}
         method = p.get("act_method", "POST").upper()
         body = p.get("act_body") or {}
-        body = {**body, p["field"]: body.get(p["field"], p.get("value", "hx-admin"))}
+        if not isinstance(body, dict):
+            raise ValueError("state.delta act_body must be a JSON object")
+        if p["field"] in body:
+            raise ValueError(
+                f"state.delta field {p['field']!r} is already in act_body; smuggle a field the write "
+                "does not ask for by omitting it from act_body"
+            )
+        body = {**body, p["field"]: p.get("value", "hx-admin")}
         control = p.get("control_body")
         if control is None:  # the attribution control: the same write, field removed
             control = {k: v for k, v in body.items() if k != p["field"]}
