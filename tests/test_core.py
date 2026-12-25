@@ -1213,6 +1213,28 @@ class ExecTest(unittest.TestCase):
         self.assertIsNotNone(shell)
         self.assertTrue(shell.replace("\\", "/").lower().endswith("git/usr/bin/bash.exe"), shell)
 
+    @unittest.skipUnless(os.name == "nt" and os.path.exists(r"C:\Program Files\Git\usr\bin\bash.exe"),
+                         "needs Git for Windows")
+    def test_git_coreutils_are_on_shell_path(self):
+        git_dir = os.path.dirname(shutil.which("git") or "")
+        if not git_dir:
+            self.skipTest("git not on PATH")
+        tmp = tempfile.mkdtemp()
+        try:
+            scope = make_scope(tmp, 9999)
+            ev = Evidence(tmp)
+            saved = os.environ.pop("PATH", "")
+            os.environ["PATH"] = r"C:\Windows\System32;C:\Windows" + os.pathsep + git_dir
+            try:
+                res = run_bash("head -c 0 </dev/null; tail --version | head -1; echo coreutils-ok",
+                               scope=scope, evidence=ev, cwd=tmp)
+            finally:
+                os.environ["PATH"] = saved
+            self.assertEqual(res["exit_code"], 0, res["output"])
+            self.assertIn("coreutils-ok", res["output"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)  # pipeline grandchildren may linger briefly on Windows
+
     def test_scope_denies_before_execution(self):
         with tempfile.TemporaryDirectory() as tmp:
             scope = make_scope(tmp, 9999)
@@ -1656,6 +1678,17 @@ class PlanTest(unittest.TestCase):
         pairs = [tokens[i + 1] for i, token in enumerate(tokens) if token == "--param"]
         self.assertIs(_params(pairs, None)["follow"], False)
 
+    def test_plan_proposes_idor_without_configured_identities(self):
+        from hx.surface import Entry, plan
+
+        entry = Entry(key="a", scheme="http", host="h", port=8000, method="GET",
+                      template="/profile/{id}", params=[])
+        proposals = [p for p in plan([entry], identities=[]) if p["oracle"] == "idor.differential"]
+        self.assertTrue(proposals, "no scope identities must not suppress the IDOR probe")
+        self.assertEqual(proposals[0]["params"]["headers_a"], "{$HEADERS_A}")
+        self.assertEqual(proposals[0]["params"]["headers_b"], "{$HEADERS_B}")
+        self.assertNotIn("identity_a", proposals[0]["params"])
+
     def test_plan_proposes_graphql_body_authorization_controls(self):
         from hx.surface import Entry, plan, plan_commands
 
@@ -2076,6 +2109,19 @@ class CliTest(unittest.TestCase):
                     os.environ.pop(k, None)
                     if v is not None:
                         os.environ[k] = v
+
+    def test_oracle_show_prints_skeleton(self):
+        from hx.cli import main
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["oracle", "show", "idor.differential"]), 0)
+        text = out.getvalue()
+        self.assertIn('"idor.differential"', text)
+        self.assertIn("--param path_other=", text)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(main(["oracle", "show", "nope"]), 2)
 
     def test_cli_surface(self):
         from hx.cli import main
@@ -3034,7 +3080,7 @@ class IdentityTest(unittest.TestCase):
             with self.assertRaises(ScopeError):
                 scope.identity_headers("carol")   # vault refs are the runner's job, not v0's
 
-    def test_oracle_ctx_prefers_identity_label_over_literal_headers(self):
+    def test_oracle_ctx_prefers_literal_headers_and_errors_helpfully(self):
         with tempfile.TemporaryDirectory() as tmp:
             doc = default_scope_doc("127.0.0.1", 9999)
             doc["identities"] = {"alice": {"headers": {"Cookie": "sid=alice"}}}
@@ -3045,6 +3091,11 @@ class IdentityTest(unittest.TestCase):
             self.assertEqual(ctx.ident(None), {})
             self.assertEqual(ctx.resolve_identity({"identity_a": "alice"}, "a"), {"Cookie": "sid=alice"})
             self.assertEqual(ctx.resolve_identity({"headers_a": {"X-Test": "1"}}, "a"), {"X-Test": "1"})
+            both = {"identity_a": "mallory", "headers_a": {"Cookie": "sid=bob"}}
+            self.assertEqual(ctx.resolve_identity(both, "a"), {"Cookie": "sid=bob"},
+                             "explicit headers win; an invented label must not crash the run")
+            with self.assertRaisesRegex(ValueError, "literal headers"):
+                ctx.resolve_identity({"identity_a": "mallory"}, "a")
             self.assertIsNone(ctx.resolve_identity({}, "a"))
 
 

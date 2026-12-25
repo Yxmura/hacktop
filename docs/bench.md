@@ -37,7 +37,7 @@ classes detected, 20/20 patched controls as expected, 19/20 patched twins explic
 defensive rows sound, 9/9 gates held, and zero false positives. Race is positive-only, so its patched
 control is expected `inconclusive` rather than refuted. Focused tranches were OOB 7/7 in 4.9s,
 authenticated browser 6/6 in 44.6s, and race 2/2 in 3.6s. After the Windows execution fixes, the
-full suite ran 160 tests in 231.7s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
+full suite ran 163 tests in 274.0s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
 on Windows. All six focused race groups passed in 12.8s, and the twin proof passed five additional
 consecutive runs.
 

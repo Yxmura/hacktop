@@ -106,7 +106,15 @@ class Ctx:
         self.timeout = timeout
 
     def ident(self, label: str | None) -> dict:
-        return self.scope.identity_headers(label) if label else {}
+        if not label:
+            return {}
+        try:
+            return self.scope.identity_headers(label)
+        except Exception as e:
+            raise ValueError(
+                f"unknown identity {label!r}; known identities: {sorted(self.scope.identities)}; "
+                "pass literal headers_a/headers_b instead"
+            ) from e
 
     UA = "hx-harness/0.1"
 
@@ -142,13 +150,11 @@ class Ctx:
         return [h for h in self.canary.hits if since is None or h["ts"] >= since]
 
     def resolve_identity(self, p: dict, which: str) -> dict | None:
-        """Accept either an identity label or literal headers, so tests stay trivial."""
-        label = p.get(f"identity_{which}")
-        if label:
-            return self.ident(label)
+        """Literal headers win over an identity label: explicit beats named."""
         raw = p.get(f"headers_{which}")
         if not raw:
-            return None
+            label = p.get(f"identity_{which}")
+            return self.ident(label) if label else None
         if isinstance(raw, dict):
             return raw
         try:

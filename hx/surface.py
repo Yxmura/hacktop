@@ -459,12 +459,17 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
                 out.append({"oracle": "xss.execute", "why": xss_why, "params": xss_params})
             continue
 
-        if "{id}" in e.template and first_id:
+        if "{id}" in e.template:
+            idor_params = {"base": url[: len(url) - len(e.template)], "path_other": e.template,
+                           "path_own": e.template}
+            if first_id:
+                idor_params.update(identity_a=first_id, identity_b=second_id or "{$IDENTITY_B}")
+            else:
+                idor_params.update(headers_a="{$HEADERS_A}", headers_b="{$HEADERS_B}")
             out.append({
                 "oracle": "idor.differential",
                 "why": "parameterised object: swap the id between two real identities",
-                "params": {"base": url[: len(url) - len(e.template)], "path_other": e.template,
-                           "path_own": e.template, "identity_a": first_id, "identity_b": second_id or "{$IDENTITY_B}"},
+                "params": idor_params,
             })
         if e.identities and any(h in e.template.lower() for h in
                                 ("/api/", "/me", "/account", "/profile", "/config", "/settings")):

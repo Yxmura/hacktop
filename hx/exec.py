@@ -148,6 +148,16 @@ def run_bash(
                 # Windows environment keys are case-insensitive; the POSIX shell's are not.
                 cmd = f"export {' '.join(exports)}; {cmd}"
             argv = [shell, "-c", cmd]
+            # A desktop-launched process inherits a native Windows PATH with no Git
+            # coreutils in it: tail/head/cat vanish. Append Git's bins (found via the
+            # shell path) without shadowing anything already present.
+            shell_dir = os.path.dirname(shell)
+            git_bins = [shell_dir, os.path.join(os.path.dirname(os.path.dirname(shell_dir)), "mingw64", "bin")]
+            current = env.get("PATH", "")
+            have = {p.lower() for p in current.split(os.pathsep) if p}
+            additions = [d for d in git_bins if os.path.isdir(d) and d.lower() not in have]
+            if additions:
+                env["PATH"] = current + (os.pathsep if current else "") + os.pathsep.join(additions)
         proc = subprocess.run(
             argv,
             cwd=cwd,

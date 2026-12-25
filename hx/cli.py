@@ -154,6 +154,16 @@ def cmd_oracle(args) -> int:
     if args.action == "list":
         print(json.dumps(oracles.catalogue(), indent=2))
         return 0
+    if args.action == "show":
+        try:
+            oracle = oracles.get(args.name or "")
+        except KeyError as e:
+            print(e, file=sys.stderr)
+            return 2
+        entry = next(e for e in oracles.catalogue() if e["name"] == oracle.name)
+        print(json.dumps(entry, indent=2))
+        print(_param_skeleton(oracle.name, oracle, {}))
+        return 0
     name = args.name
     try:
         oracle = oracles.get(name)
@@ -228,8 +238,11 @@ def cmd_surface(args) -> int:
         if args.untested:
             rows = [e for e in rows if not e.tested]
         identities = list((_scope(args).doc.get("identities") or {}).keys())
+        proposals = plan(rows, identities)
+        if getattr(args, "oracle", None):
+            proposals = [p for p in proposals if p["oracle"] == args.oracle]
         print(f"# {len(rows)} entries, {len(identities)} identities; fill every {{$PLACEHOLDER}} and run")
-        for line in plan_commands(plan(rows, identities)):
+        for line in plan_commands(proposals):
             print(line)
         return 0
     if args.action in ("ls", "writes"):
@@ -545,7 +558,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_scope)
 
     s = sub.add_parser("oracle", help="list or run oracles")
-    s.add_argument("action", choices=["list", "run"])
+    s.add_argument("action", choices=["list", "show", "run"])
     s.add_argument("name", nargs="?")
     s.add_argument("--param", action="append")
     s.add_argument("--json-file")
@@ -570,6 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, default=80)
     s.add_argument("--ttl", type=float, default=900.0)
     s.add_argument("--untested", action="store_true")
+    s.add_argument("--oracle", help="with plan: only proposals for this oracle")
     s.add_argument("--writes", action="store_true", help="only non-GET entries, with their fields")
     s.set_defaults(func=cmd_surface)
 
