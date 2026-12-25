@@ -9,6 +9,7 @@ import shutil
 import sys
 
 from . import oracles
+from .config import configured_steps, load as load_config, set_value, unset_value
 from .egress import Canary, EgressProxy
 from .evidence import Evidence, export_bundle, list_runs, run_dir, verify_chain
 from .exec import install_shim
@@ -27,13 +28,17 @@ def _root(args) -> str:
 
 
 def _max_steps(args, default: int) -> int:
-    """Step cap resolution: --max-steps flag, then $HX_MAX_STEPS, then the command default."""
+    """Step cap resolution: --max-steps flag, then $HX_MAX_STEPS, then `hx config`, then default."""
     if getattr(args, "max_steps", None):
         return args.max_steps
     try:
-        return int(os.environ.get("HX_MAX_STEPS") or default)
+        env = int(os.environ.get("HX_MAX_STEPS") or 0)
     except ValueError:
-        return default
+        env = 0
+    if env:
+        return env
+    root = getattr(args, "root", None) or os.environ.get("HX_ROOT") or ".hx"
+    return configured_steps(root) or default
 
 
 def _scope(args) -> Scope:
@@ -115,6 +120,34 @@ def _param_skeleton(name: str, oracle, params: dict) -> str:
             shown = json.dumps(value) if not isinstance(value, str) else value
             parts.append(f"--param {key}={shown}")
     return " ".join(parts) + "   # fill placeholders; optional: " + ", ".join(oracle.optional)
+
+
+def cmd_config(args) -> int:
+    from .config import load as _load
+
+    root = _root(args)
+    if args.action == "show":
+        print(json.dumps(_load(root), indent=2, sort_keys=True) or "{}")
+        return 0
+    if args.action == "unset":
+        if args.key != "max_steps":
+            print(f"unknown config key {args.key!r} (known: max_steps)", file=sys.stderr)
+            return 2
+        print(json.dumps(unset_value(root, "max_steps")))
+        return 0
+    if args.key != "max_steps":
+        print(f"unknown config key {args.key!r} (known: max_steps)", file=sys.stderr)
+        return 2
+    try:
+        value = int(args.value)
+    except (TypeError, ValueError):
+        print(f"max_steps must be an integer, got {args.value!r}", file=sys.stderr)
+        return 2
+    if not 1 <= value <= 100000:
+        print("max_steps must be between 1 and 100000", file=sys.stderr)
+        return 2
+    print(json.dumps(set_value(root, "max_steps", value)))
+    return 0
 
 
 def cmd_oracle(args) -> int:
@@ -484,6 +517,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--target", action="append")
     s.add_argument("--force", action="store_true")
     s.set_defaults(func=cmd_init)
+
+    s = sub.add_parser("config", help="persistent operator settings (max_steps)")
+    s.add_argument("action", choices=["show", "set", "unset"])
+    s.add_argument("key", nargs="?", help="max_steps")
+    s.add_argument("value", nargs="?", help="integer 1..100000")
+    s.set_defaults(func=cmd_config)
 
     s = sub.add_parser("scope", help="show the signed scope")
     s.add_argument("action", nargs="?", choices=["show"], default="show")

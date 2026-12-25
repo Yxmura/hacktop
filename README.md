@@ -85,7 +85,7 @@ make check     # free, no API cost
 | Seeded bugs detected | 20/20 |
 | Patched controls correct | 20/20 |
 | False positives | 0 |
-| Tests | 147 passed, 1 POSIX-only skip |
+| Tests | 150 passed, 1 POSIX-only skip |
 
 Model track, 8 newest classes, 20 steps each:
 
@@ -107,6 +107,6 @@ python3 -m hx run -p "Map http://127.0.0.1:8080 and prove what you can" --max-st
 - Runtime dependencies: none
 - Optional: `mitmproxy` for HTTPS bodies
 - Full bench: POSIX shell + Chrome, Chromium, or Edge
-- Steps: 100 by default for `hx run`, 20 for bench measurement. Override with `--max-steps N` or `HX_MAX_STEPS=N`
+- Steps: 100 by default for `hx run`, 20 for bench measurement. Set with `--max-steps N`, `HX_MAX_STEPS=N`, or inside hx itself: `hx config set max_steps 80` (applies next turn, even mid-run)
 
 Long version: [docs/bench.md](docs/bench.md)

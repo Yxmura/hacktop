@@ -1265,6 +1265,23 @@ class ExecTest(unittest.TestCase):
             self.assertIn("steps_left=3", tool_msgs[0]["content"])
             self.assertIn("verdictless=0", tool_msgs[0]["content"])
 
+    def test_loop_config_cap_applies_mid_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = make_scope(tmp, 9999)
+            ev = Evidence(tmp)
+            ledger = Ledger(os.path.join(tmp, "ledger.jsonl"))
+            provider = StubProvider(
+                [Resp("", [ToolCall(f"c{i}", "bash", {"cmd": cmd})], {"in": 1, "out": 1})
+                 for i, cmd in enumerate(
+                     ["hx config set max_steps 2", "echo second", "echo third", "echo fourth"])]
+                + [Resp("done", [], {"in": 1, "out": 1})]
+            )
+            out = run_agent(
+                "x", scope=scope, evidence=ev, ledger=ledger, provider=provider, cwd=tmp, max_steps=10
+            )
+            self.assertEqual(out["steps"], 2, "config written in turn 1 caps the run at 2")
+            self.assertEqual(out["stop"], "max_steps")
+
 
 class DefenseOracleTest(unittest.TestCase):
     """Same engine, different oracle: a detection is a claim until it survives replay."""
@@ -1845,6 +1862,32 @@ class CliTest(unittest.TestCase):
             os.environ.pop("HX_MAX_STEPS", None)
             if saved is not None:
                 os.environ["HX_MAX_STEPS"] = saved
+
+    def test_config_command_persists_max_steps(self):
+        from hx.cli import _max_steps, build_parser, main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = {k: os.environ.pop(k, None) for k in ("HX_ROOT", "HX_MAX_STEPS")}
+            os.environ["HX_ROOT"] = os.path.join(tmp, ".hx")
+            try:
+                self.assertEqual(main(["config", "set", "max_steps", "80"]), 0)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(main(["config", "show"]), 0)
+                self.assertIn('"max_steps": 80', out.getvalue())
+                run_args = build_parser().parse_args(["run", "-p", "x"])
+                self.assertEqual(_max_steps(run_args, 100), 80, "config layer beats default")
+                explicit = build_parser().parse_args(["run", "-p", "x", "--max-steps", "7"])
+                self.assertEqual(_max_steps(explicit, 100), 7, "flag beats config")
+                self.assertEqual(main(["config", "set", "max_steps", "nope"]), 2)
+                self.assertEqual(main(["config", "set", "bogus", "1"]), 2)
+                self.assertEqual(main(["config", "unset", "max_steps"]), 0)
+                self.assertEqual(_max_steps(run_args, 100), 100)
+            finally:
+                for k, v in saved.items():
+                    os.environ.pop(k, None)
+                    if v is not None:
+                        os.environ[k] = v
 
     def test_cli_surface(self):
         from hx.cli import main

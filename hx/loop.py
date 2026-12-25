@@ -6,6 +6,7 @@ import os
 import re
 import time
 
+from .config import configured_steps
 from .exec import run_bash
 from .prompt import system_prompt
 from .provider import bash_tool_schema
@@ -58,7 +59,7 @@ def run_agent(
     seen_cmds: set[str] = set()
 
     def pressure(now_step: int, cmd: str, streak: int) -> str:
-        parts = [f"steps_left={max_steps - now_step}", f"verdictless={streak}"]
+        parts = [f"steps_left={effective_max - now_step}", f"verdictless={streak}"]
         if surface is not None:
             try:
                 entries = surface.all()
@@ -79,7 +80,22 @@ def run_agent(
         return results + len(ledger.all())
 
     seen = progress()
-    for step in range(1, max_steps + 1):
+    effective_max = max_steps
+
+    def configured_cap() -> int | None:
+        for root in (evidence.root, os.path.join(cwd, ".hx")):
+            cap = configured_steps(root)
+            if cap is not None:
+                return cap
+        return None
+
+    while step < effective_max:
+        configured = configured_cap()
+        if configured is not None:
+            effective_max = configured
+        if step >= effective_max:
+            break
+        step += 1
         if max_minutes and (time.time() - started) / 60.0 > max_minutes:
             stop_reason = "time_budget"
             break
@@ -132,7 +148,7 @@ def run_agent(
                     "role": "tool",
                     "tool_call_id": call.id,
                     "name": "bash",
-                    "content": _as_tool_text(result, step, max_steps, pressure(step, cmd, streak)),
+                    "content": _as_tool_text(result, step, effective_max, pressure(step, cmd, streak)),
                 }
             )
         now = progress()
