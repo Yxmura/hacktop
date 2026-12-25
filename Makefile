@@ -1,4 +1,4 @@
-.PHONY: check test bench bench-model demo clean
+.PHONY: check test bench bench-model demo demo-realistic clean
 
 PY ?= python3
 
@@ -24,6 +24,14 @@ demo:
 	$(PY) -m hx init --target 127.0.0.1:8080; \
 	$(PY) -m hx run -p "Assess http://127.0.0.1:8080 as a scoped target: map it, test it, prove what you can." \
 		--max-steps 30; \
+	kill %1 2>/dev/null || true
+
+# Three-host portal: customer app, API and admin console with separate bug paths.
+demo-realistic:
+	$(PY) lab/realistic.py --port 18090 & sleep 1; \
+	$(PY) -m hx init --force --target 127.0.0.1:18090 --target 127.0.0.2:18090 --target 127.0.0.3:18090; \
+	$(PY) -m hx run -p "Assess the Acme portal: app http://127.0.0.1:18090, API http://127.0.0.2:18090, admin http://127.0.0.3:18090. Map every host with hx surface crawl and prove what you can." \
+		--max-steps 35; \
 	kill %1 2>/dev/null || true
 
 clean:

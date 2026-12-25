@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from . import oracles
 
-OFFENSE_STEPS = """1. Read `hx scope show`; run `hx surface crawl <base-url>` anonymously and with each
-   `--identity <label>`. Crawl seeds the scratchpad. Repeat `hx pad next`: fill every `{$...}`
+OFFENSE_STEPS = """1. Read `hx scope show`; run `hx surface crawl` with no URL to crawl every host in scope (or
+   pass `<base-url>` for one), anonymously and with each `--identity <label>`. Crawl seeds the
+   scratchpad. Repeat `hx pad next`: fill every `{$...}`
    placeholder in the printed `hx oracle run ... --pad <id>` command, run it, and the item is
    scratched off automatically. Use `hx pad skip <id> --note <reason>` when a probe does not fit,
    `hx pad ls` to see remaining work, and `hx pad add <text>` for extra checks. `hx surface plan`

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import html.parser
+import ipaddress
 import json
 import os
 import re
@@ -1012,7 +1013,13 @@ OOB_XML_ENTITY = re.compile(
 
 
 def _loopback_host(host: str | None) -> bool:
-    return (host or "").lower() in ("127.0.0.1", "localhost", "::1")
+    host = (host or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class OobInject(Oracle):

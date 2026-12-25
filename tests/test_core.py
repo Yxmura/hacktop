@@ -1925,7 +1925,9 @@ class PadTest(unittest.TestCase):
             second = pad.add("POST /comment XSS", key="xss")
             self.assertEqual((first["id"], second["id"]), ("p1", "p2"))
             self.assertEqual(pad.add("duplicate", key="cors")["id"], "p1", "seed/add dedupes by key")
-            self.assertEqual(render(pad.all()).count("[ ]"), 2)
+            rendered = render(pad.all())
+            self.assertEqual(rendered.count("[ ]"), 2)
+            self.assertIn("next: p1", rendered, "the list includes the next actionable item")
             from hx.pad import render_next
 
             self.assertIn("manual item", render_next(pad.next_open()))
@@ -2253,6 +2255,32 @@ class AcpTest(unittest.TestCase):
         hosts = {t.host for t in scope.targets}
         self.assertEqual(hosts, {"127.0.0.1", "localhost"},
                          "loopback auto-scope includes a second origin for CORS/CSRF proofs")
+
+    def test_acp_prompt_with_multiple_urls_creates_one_multi_host_scope(self):
+        from hx.acp import AcpServer
+        from hx.scope import Scope
+
+        self.assertEqual(
+            AcpServer._prompt_targets("app http://127.0.0.1:18090 api http://127.0.0.2:18090 admin http://127.0.0.3:18090"),
+            [("127.0.0.1", 18090), ("127.0.0.2", 18090), ("127.0.0.3", 18090)],
+        )
+        script = [Resp("checking", [ToolCall("c1", "bash", {"cmd": "echo multi"})], {"in": 1, "out": 1}),
+                  Resp("done", [], {"in": 1, "out": 1})]
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text":
+                        "Assess http://127.0.0.1:18090 and http://127.0.0.2:18090 and http://127.0.0.3:18090"}]}},
+        ], script, with_scope=False)
+        by_id = {m.get("id"): m for m in msgs if "id" in m}
+        self.assertEqual(by_id[3]["result"], {"stopReason": "end_turn"})
+        texts = [m["params"]["update"]["content"]["text"] for m in msgs
+                 if m.get("method") == "session/update"
+                 and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
+        msg = next(t for t in texts if "Created signed scope" in t)
+        self.assertIn("3 hosts", msg)
+        scope_path = msg.split(" at ", 1)[1].split(". Working in ", 1)[0]
+        scope = Scope.load(scope_path)
+        self.assertEqual({t.host for t in scope.targets}, {"127.0.0.1", "127.0.0.2", "127.0.0.3"})
 
     def test_acp_auto_session_switches_workdir_on_new_target(self):
         script = [Resp("a", [ToolCall("c1", "bash", {"cmd": "echo one"})], {"in": 1, "out": 1}),
@@ -2991,6 +3019,142 @@ class LabScenarioTest(unittest.TestCase):
     def test_bad_only_name_is_refused(self):
         with self.assertRaises(ValueError):
             LabServer(only="not-a-bug")
+
+
+class RealisticLabTest(unittest.TestCase):
+    """Three hosts, one app, separate bug paths: crawl-all, per-host planning and proof."""
+
+    def _scope(self, tmp, port):
+        from hx.scope import Scope, default_scope_doc
+        from lab.realistic import ADMIN_HOST, API_HOST, APP_HOST
+
+        doc = default_scope_doc(APP_HOST, port)
+        for host in (API_HOST, ADMIN_HOST):
+            doc["targets"].append({"host": host, "port": port, "paths": ["/*"], "methods": ["*"]})
+        path = os.path.join(tmp, "scope.json")
+        Scope(doc, path).save(path)
+        return Scope.load(path)
+
+    def test_crawl_all_hosts_seeds_exhaustive_pad_and_plans_per_host(self):
+        from hx.cli import main
+        from hx.pad import Pad
+        from hx.surface import Surface
+        from lab.realistic import ADMIN_HOST, API_HOST, APP_HOST, RealisticLabServer
+
+        srv = RealisticLabServer(port=0).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = os.path.join(tmp, ".hx")
+                self._scope(root, srv.port)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(main(["--root", root, "surface", "crawl"]), 0)
+                result = json.loads(out.getvalue())
+                self.assertEqual(len(result["targets"]), 3)
+                entries = Surface(os.path.join(root, "surface.jsonl")).all()
+                self.assertEqual({e.host for e in entries}, {APP_HOST, API_HOST, ADMIN_HOST})
+                self.assertTrue(any(e.host == API_HOST and e.template == "/api/v1/users/{id}" for e in entries))
+                self.assertTrue(any(e.host == ADMIN_HOST and e.template == "/admin" for e in entries))
+                self.assertTrue(any(e.host == APP_HOST and e.template == "/account/state" for e in entries))
+                self.assertFalse(any(e.host == APP_HOST and e.template == "/account/{id}" for e in entries),
+                                 "static account subroutes must not collapse into object ids")
+                pad = Pad(os.path.join(root, "pad.jsonl")).all()
+                self.assertGreater(len(pad), 14, "scratchpad is exhaustive, compact families first")
+                labels = [item["text"] for item in pad]
+                self.assertTrue(any("browser.identity cors" in x and API_HOST in x for x in labels))
+                self.assertTrue(any("browser.identity csrf" in x and APP_HOST in x for x in labels))
+                self.assertTrue(any("jwt" in x and ADMIN_HOST in x for x in labels))
+
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(main(["--root", root, "surface", "plan", "--oracle",
+                                           "browser.identity"]), 0)
+                plan_text = out.getvalue()
+                self.assertIn("path=/api/v1/private", plan_text)
+                self.assertIn(f"attack_url=http://{APP_HOST}:{srv.port}/attack", plan_text)
+                self.assertIn("path=/account/email", plan_text)
+                self.assertIn(f"attack_url=http://{API_HOST}:{srv.port}/attack", plan_text)
+                self.assertIn("read_path=/account/state", plan_text)
+                self.assertIn("login_url=http://127.0.0.1", plan_text)
+                self.assertIn("login_url=http://127.0.0.2", plan_text)
+
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(main(["--root", root, "pad", "next"]), 0)
+                self.assertIn("run: hx oracle run", out.getvalue())
+                self.assertIn("--pad p1", out.getvalue())
+
+                # A crawl of one host also follows in-scope cross-host links.
+                other = os.path.join(tmp, "one.jsonl")
+                from hx.surface import Surface as S
+
+                surface = S(other)
+                scope = self._scope(root, srv.port)
+                surface.crawl(srv.app_base, scope)
+                self.assertTrue(any(e.host == API_HOST for e in surface.all()))
+        finally:
+            srv.stop()
+
+    def test_cross_host_oracles_prove_on_the_realistic_twin(self):
+        from hx.bench import jwt_none
+        from hx.egress import Canary
+        from lab.realistic import API_HOST, APP_HOST, RealisticLabServer
+
+        srv = RealisticLabServer(port=0).start()
+        try:
+            port = srv.port
+            cases = [
+                ("idor.differential", {
+                    "base": srv.api_base, "path_other": "/api/v1/users/bob",
+                    "path_own": "/api/v1/users/alice", "path_missing": "/api/v1/users/nobody",
+                    "headers_a": {"Cookie": "sid=alice"}, "headers_b": {"Cookie": "sid=bob"},
+                }),
+                ("xss.execute", {
+                    "base": srv.app_base, "path": "/account/notes", "view_path": "/account",
+                    "param": "note", "method": "POST",
+                    "login_url": srv.app_base + "/login?as=alice&next={next}",
+                    "identity_marker": "alice-sealed-nonce", "headers_a": {"Cookie": "sid=alice"},
+                }),
+                ("browser.identity", {
+                    "kind": "csrf", "base": srv.app_base, "path": "/account/email",
+                    "login_url": srv.app_base + "/login?as=alice&next={next}",
+                    "attack_url": f"http://{API_HOST}:{port}/attack?kind=csrf&target={{target}}"
+                                  "&nonce={nonce}&marker={marker}&identity={identity}&value={value}&field={field}",
+                    "identity_marker": "alice-sealed-nonce", "headers_a": {"Cookie": "sid=alice"},
+                    "field": "email", "value_path": "email", "read_path": "/account/state",
+                }),
+                ("browser.identity", {
+                    "kind": "cors", "base": srv.api_base, "path": "/api/v1/private",
+                    "login_url": srv.api_base + "/login?as=alice&next={next}",
+                    "attack_url": f"http://{APP_HOST}:{port}/attack?kind=cors&target={{target}}"
+                                  "&nonce={nonce}&marker={marker}&identity={identity}",
+                    "identity_marker": "alice-sealed-nonce", "headers_a": {"Cookie": "sid=alice"},
+                }),
+                ("http.classproof", {
+                    "class": "jwt", "url_template": srv.admin_base + "/admin",
+                    "marker": "admin-secret", "expect_alg": "none",
+                    "headers_test": {"Authorization": "Bearer " + jwt_none()},
+                    "headers_control": {"Authorization": "Bearer junk"},
+                }),
+            ]
+            with tempfile.TemporaryDirectory() as tmp:
+                scope = self._scope(tmp, port)
+                for oracle_name, params in cases:
+                    with self.subTest(oracle=oracle_name, path=params.get("path", "/admin")):
+                        ctx = oracles.Ctx(scope, Evidence(tmp))
+                        _, verdict = oracles.get(oracle_name).run(ctx, params, stability=1)
+                        self.assertEqual(verdict.status, "proven", verdict.reason)
+                ctx = oracles.Ctx(scope, Evidence(tmp), canary=Canary().start())
+                try:
+                    _, verdict = oracles.get("oob.inject").run(
+                        ctx, {"kind": "cmd", "url_template": srv.api_base + "/api/v1/diagnostics/ping?host={payload}",
+                              "wait": 0.1}, stability=1)
+                    self.assertEqual(verdict.status, "proven", verdict.reason)
+                finally:
+                    ctx.canary.stop()
+                self.assertTrue(oracles._loopback_host("127.0.0.2"))
+        finally:
+            srv.stop()
 
 
 class HarnessGuardTest(unittest.TestCase):

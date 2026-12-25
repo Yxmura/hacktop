@@ -32,6 +32,16 @@ ID_PARENT_HINTS = {
     "profile", "profiles", "user", "users", "account", "accounts", "order", "orders",
     "document", "documents", "item", "items", "object", "objects",
 }
+STATIC_SEGMENTS = {
+    "state", "status", "notes", "email", "settings", "update", "delete", "edit", "create", "new",
+    "search", "list", "me", "private", "public", "login", "logout", "password", "history",
+    "preferences", "comments", "notifications", "export", "import", "avatar", "csrf-state",
+    "account", "profile", "admin", "health", "version", "feed", "docs", "help",
+}
+
+
+def _leaf(template: str) -> str:
+    return template.rsplit("/", 1)[-1].lower()
 
 
 def template_path(path: str) -> str:
@@ -117,7 +127,7 @@ class Surface:
     def _collapse_siblings(self, entries: list[Entry], template: str, parts, params, key: str, method: str):
         """Collapse name-shaped object IDs, not static API routes or write actions."""
         parent = template.rsplit("/", 1)[0]
-        if template.endswith("{id}") or "/" not in template.strip("/"):
+        if template.endswith("{id}") or "/" not in template.strip("/") or _leaf(template) in STATIC_SEGMENTS:
             return template, key
         parent_name = parent.rstrip("/").rsplit("/", 1)[-1].lower()
         if method.upper() != "GET" or parent_name not in ID_PARENT_HINTS:
@@ -128,12 +138,14 @@ class Surface:
         for e in entries:
             other_parent = e.template.rsplit("/", 1)[0]
             if (other_parent == parent and e.template != template and e.method.upper() == "GET"
+                    and _leaf(e.template) not in STATIC_SEGMENTS
                     and (e.scheme, e.host, e.port) == (scheme, host, port)):
                 collapsed = parent + "/{id}"
                 needle = f"{e.scheme}://{e.host}:{e.port}"
                 for x in entries:  # rewrite the sibling we already stored
                     if (x.method.upper() == "GET" and (x.scheme, x.host, x.port) == (scheme, host, port)
-                            and x.template.startswith(parent + "/") and "/" not in x.template[len(parent) + 1:]):
+                            and x.template.startswith(parent + "/") and "/" not in x.template[len(parent) + 1:]
+                            and _leaf(x.template) not in STATIC_SEGMENTS):
                         x.template = collapsed
                         x.key = f"{needle}{collapsed}" + (f"?{','.join(x.params)}" if x.params else "")
                 self._rewrite(entries)
@@ -184,7 +196,7 @@ class Surface:
             found = self._katana(base_url, depth, limit, timeout, headers)
             if found:
                 engines.append("katana")
-        spidered = self._spider(base_url, depth, limit, timeout, headers)
+        spidered = self._spider(base_url, depth, limit, timeout, headers, scope=scope)
         if spidered:
             engines.append("spider")
         urls = list(dict.fromkeys(found + [u for u, _ in spidered]))[: limit * 2]
@@ -226,7 +238,8 @@ class Surface:
             return []
         return [line.strip() for line in out.stdout.splitlines() if line.strip().startswith("http")]
 
-    def _spider(self, base_url: str, depth: int, limit: int, timeout: float, headers: dict) -> list[tuple[str, str]]:
+    def _spider(self, base_url: str, depth: int, limit: int, timeout: float, headers: dict,
+                scope=None) -> list[tuple[str, str]]:
         origin = urllib.parse.urlsplit(base_url)
         seen: set[str] = set()
         queue = [(base_url, 0)]
@@ -249,7 +262,9 @@ class Surface:
             for link in parse_links(body):
                 absolute = urllib.parse.urljoin(url, link)
                 parts = urllib.parse.urlsplit(absolute)
-                if parts.scheme in ("http", "https") and parts.hostname == origin.hostname:
+                if parts.scheme not in ("http", "https"):
+                    continue
+                if parts.hostname == origin.hostname or (scope is not None and scope.resolve_url(absolute).allow):
                     queue.append((absolute, level + 1))
         return out
 
@@ -353,7 +368,8 @@ def _private_view(entries: list["Entry"]) -> str | None:
 
 
 def _preferred_read(entries: list["Entry"]) -> str | None:
-    for preferred in ("/csrf-state", "/account", "/me", "/settings", "/whoami"):
+    for preferred in ("/csrf-state", "/account/state", "/account", "/me", "/api/v1/me",
+                      "/settings", "/whoami"):
         if any(e.method.upper() == "GET" and e.template == preferred for e in entries):
             return preferred
     for e in entries:
@@ -379,10 +395,9 @@ def plan(entries: list["Entry"], identities: list[str] | None = None,
     identities = identities or []
     enforce_second_origin = second_origins is not None
     second_origins = second_origins or {}
-    reads = [_url(e) for e in entries if any(h in e.template for h in READ_HINTS)]
-    preferred_read = _preferred_read(entries)
-    preferred_read_url = next((_url(e) for e in entries if e.template == preferred_read), None)
-    root_view = "/" if any(e.method.upper() == "GET" and e.template == "/" for e in entries) else None
+    by_origin: dict[tuple[str, int | None], list[Entry]] = {}
+    for entry in entries:
+        by_origin.setdefault((entry.host, entry.port), []).append(entry)
     out: list[dict] = []
     static = 0
     for e in entries:
@@ -390,7 +405,12 @@ def plan(entries: list["Entry"], identities: list[str] | None = None,
         first_id = e.identities[0] if e.identities else (identities[0] if identities else None)
         second_id = e.identities[1] if len(e.identities) > 1 else (identities[1] if len(identities) > 1 else None)
         origin = url[: len(url) - len(e.template)]
-        login_template = _login_template(entries, origin)
+        siblings = by_origin[(e.host, e.port)]
+        reads = [_url(x) for x in siblings if any(h in x.template for h in READ_HINTS)]
+        preferred_read = _preferred_read(siblings)
+        preferred_read_url = next((_url(x) for x in siblings if x.template == preferred_read), None)
+        root_view = "/" if any(x.method.upper() == "GET" and x.template == "/" for x in siblings) else None
+        login_template = _login_template(siblings, origin)
         has_second_origin = (e.host, e.port) in second_origins
         can_cross_origin = has_second_origin or not enforce_second_origin
         second_origin = second_origins.get((e.host, e.port), "{$SECOND_ORIGIN}")
@@ -417,18 +437,14 @@ def plan(entries: list["Entry"], identities: list[str] | None = None,
             low_fields = [f.lower() for f in fields]
             low_path = e.template.lower()
             parts = [part for part in low_path.split("/") if part]
-            object_path = any(part in
-                              ("profile", "profiles", "account", "accounts", "user", "users",
-                               "order", "orders", "document", "documents", "invoice", "invoices")
-                              for part in parts)
-            action_path = any(part in
-                              ("update", "delete", "create", "edit", "save", "change", "email",
-                               "settings", "comment", "redeem", "claim")
-                              for part in parts)
+            object_endpoint = bool(parts) and parts[-1] in (
+                "profile", "profiles", "account", "accounts", "user", "users",
+                "order", "orders", "document", "documents", "invoice", "invoices",
+            )
             if "graphql" not in low_path and (
                 any(f in ("id", "user_id", "userid", "account_id", "owner", "owner_id", "customer_id")
                     for f in low_fields)
-                or (object_path and not action_path)
+                or object_endpoint
             ):
                 params = {
                     "base": origin, "path_other": e.template, "path_own": e.template,
@@ -532,7 +548,7 @@ def plan(entries: list["Entry"], identities: list[str] | None = None,
                     "why": "if the write is rendered back, execution is provable; reflection is not",
                     "params": xss_params,
                 })
-                private_view = _private_view(entries)
+                private_view = _private_view(siblings)
                 content_write = any(f in ("comment", "message", "body", "content", "text", "note", "feedback")
                                     for f in low_fields) or any(h in low_path for h in
                                                                 ("/comment", "/message", "/post", "/feedback"))
@@ -612,6 +628,8 @@ def plan(entries: list["Entry"], identities: list[str] | None = None,
                 kind = "cors"
             elif "tpl" in low or "template" in low:
                 kind = "ssti"
+            elif any(h in e.template.lower() for h in ("/reset", "/host")):
+                kind = "host"
             elif any(h in low for h in ("filename", "file", "path", "download")) or any(
                 h in e.template.lower() for h in ("/file", "/download", "/path")
             ):
@@ -702,7 +720,10 @@ def _representative_score(p: dict) -> int:
         if params.get("kind") == "csrf":
             return 0 if path.endswith("/email") or "account" in path else 1
     if p["oracle"] == "xss.execute":
-        return 0 if path == "/comment" else 1
+        view = str(params.get("view_path") or "")
+        if path == "/comment" or (view and path.startswith(view.rstrip("/") + "/")):
+            return 0
+        return 1
     return 0
 
 

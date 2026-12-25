@@ -289,8 +289,38 @@ def cmd_surface(args) -> int:
         return 0 if entry else 2
     if args.action == "crawl":
         try:
-            result = surface.crawl(args.url, _scope(args), depth=args.depth, limit=args.limit,
-                                   identity=args.identity or "")
+            scope = _scope(args)
+            if args.url:
+                result = surface.crawl(args.url, scope, depth=args.depth, limit=args.limit,
+                                       identity=args.identity or "")
+            else:
+                bases = []
+                for target in scope.targets:
+                    if target.network or target.host in ("*", ""):
+                        continue
+                    port = target.port
+                    scheme = "https" if port == 443 else "http"
+                    suffix = "" if port in (None, 80, 443) else f":{port}"
+                    bases.append(f"{scheme}://{target.host}{suffix}")
+                if not bases:
+                    print("no crawlable host targets in scope", file=sys.stderr)
+                    return 2
+                rows = []
+                for base in dict.fromkeys(bases):
+                    row = surface.crawl(base, scope, depth=args.depth, limit=args.limit,
+                                        identity=args.identity or "")
+                    row["base"] = base
+                    rows.append(row)
+                engines = sorted({part for row in rows for part in row["engine"].split("+") if part and part != "none"})
+                result = {
+                    "engine": "+".join(engines) or "none",
+                    "seen": sum(row["seen"] for row in rows),
+                    "new": sum(row["new"] for row in rows),
+                    "forms": sum(row["forms"] for row in rows),
+                    "out_of_scope": sum(row["out_of_scope"] for row in rows),
+                    "identity": args.identity or "",
+                    "targets": rows,
+                }
         except ScopeError as e:
             print(f"IDENTITY ERROR: {e}", file=sys.stderr)
             return 2
@@ -298,11 +328,11 @@ def cmd_surface(args) -> int:
             from .pad import Pad
             from .surface import plan as plan_probes
 
-            scope = _scope(args)
             identities = list((scope.doc.get("identities") or {}).keys())
             pad = Pad(os.path.join(_root(args), "pad.jsonl"))
             added, total = pad.seed(
-                plan_probes(surface.all(), identities, _second_origins(scope)), compact=True
+                plan_probes(surface.all(), identities, _second_origins(scope)),
+                compact=True, exhaustive=True,
             )
             result["scratchpad"] = f"{total} items ({added} new); run `hx pad next` and scratch items off"
         except Exception:  # noqa: BLE001 - a scratchpad failure must not hide the crawl result
@@ -580,7 +610,8 @@ def cmd_pad(args) -> int:
         scope = _scope(args)
         identities = list((scope.doc.get("identities") or {}).keys())
         added, total = pad.seed(
-            plan(_surface(args).all(), identities, _second_origins(scope)), compact=not args.all
+            plan(_surface(args).all(), identities, _second_origins(scope)),
+            compact=True, exhaustive=args.all,
         )
         print(f"seeded {added} new item(s); {total} total")
         print(render(pad.all()))

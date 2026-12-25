@@ -224,11 +224,12 @@ class AcpServer:
         if not os.path.isabs(cwd):
             cwd = os.path.abspath(cwd)
         root, work_cwd = self._find_root(cwd, session_id)
-        session = {"cwd": work_cwd, "root": root, "target": None, "auto": work_cwd != cwd}
+        session = {"cwd": work_cwd, "root": root, "target": None, "targets": [], "auto": work_cwd != cwd}
         if session["auto"]:
             try:
-                first = Scope.load(os.path.join(root, "scope.json")).targets[0]
-                session["target"] = (first.get("host"), int(first.get("port") or 80))
+                loaded = Scope.load(os.path.join(root, "scope.json")).targets
+                session["targets"] = [(t.host, int(t.port or 80)) for t in loaded]
+                session["target"] = session["targets"][0] if session["targets"] else None
             except Exception:  # noqa: BLE001 - history replay must not fail on a bad scope
                 pass
         self.sessions[session_id] = session
@@ -242,22 +243,35 @@ class AcpServer:
         return {}
 
     @staticmethod
-    def _prompt_target(text: str) -> tuple[str, int] | None:
+    def _prompt_targets(text: str) -> list[tuple[str, int]]:
         import re
 
-        m = re.search(r"https?://([A-Za-z0-9_.\-]+)(?::(\d{1,5}))?", text)
-        if m:
-            return m.group(1), int(m.group(2) or (443 if text[m.start():m.start() + 5] == "https" else 80))
-        m = re.search(r"target[:\s]+([A-Za-z0-9_.\-]+)(?::(\d{1,5}))?", text, re.I)
-        if m:
-            return m.group(1), int(m.group(2) or 80)
+        found: list[tuple[str, int]] = []
+
+        def add(host: str, port: int) -> None:
+            item = (host.lower(), int(port))
+            if item not in found and len(found) < 8:
+                found.append(item)
+
+        for m in re.finditer(r"(https?)://([A-Za-z0-9_.\-]+)(?::(\d{1,5}))?", text):
+            add(m.group(2), int(m.group(3) or (443 if m.group(1).lower() == "https" else 80)))
+        for m in re.finditer(r"target[:\s]+([A-Za-z0-9_.\-]+)(?::(\d{1,5}))?", text, re.I):
+            add(m.group(1), int(m.group(2) or 80))
+        if found:
+            return found
         m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3}|localhost)(?::(\d{1,5}))?\b", text)
         if m:
-            return m.group(1), int(m.group(2) or 80)
+            add(m.group(1), int(m.group(2) or 80))
+            return found
         m = re.search(r"\b([A-Za-z0-9_\-]+(?:\.[A-Za-z0-9_\-]+)+\.(?:com|net|org|io|dev|app|local|test|internal))(?::(\d{1,5}))?\b", text)
         if m:
-            return m.group(1), int(m.group(2) or 80)
-        return None
+            add(m.group(1), int(m.group(2) or 80))
+        return found
+
+    @staticmethod
+    def _prompt_target(text: str) -> tuple[str, int] | None:
+        targets = AcpServer._prompt_targets(text)
+        return targets[0] if targets else None
 
     def _prompt_text(self, params: dict) -> str:
         parts = []
@@ -285,8 +299,11 @@ class AcpServer:
             return {"stopReason": "end_turn"}
         root = session["root"]
         scope_path = os.path.join(root, "scope.json")
-        parsed_target = self._prompt_target(text)
-        switching = bool(session.get("auto") and parsed_target and session.get("target") != parsed_target)
+        parsed_targets = self._prompt_targets(text)
+        parsed_target = parsed_targets[0] if parsed_targets else None
+        previous_targets = session.get("targets") or ([session["target"]] if session.get("target") else [])
+        switching = bool(session.get("auto") and parsed_targets
+                         and not set(parsed_targets).issubset(set(previous_targets)))
         if switching or not os.path.exists(scope_path):
             if parsed_target is None:
                 self.message(
@@ -301,14 +318,19 @@ class AcpServer:
             work, root = self._target_workdir(host, port)
             scope_path = os.path.join(root, "scope.json")
             doc = default_scope_doc(host, port)
+            for extra_host, extra_port in parsed_targets[1:]:
+                doc["targets"].append({
+                    "host": extra_host, "port": extra_port, "paths": ["/*"], "methods": ["*"],
+                })
             extra_origin = None
-            if host in ("127.0.0.1", "localhost", "::1"):
+            if len(parsed_targets) == 1 and host in ("127.0.0.1", "localhost", "::1"):
                 extra_origin = "127.0.0.1" if host == "localhost" else "localhost"
                 doc["targets"].append({"host": extra_origin, "port": port, "paths": ["/*"], "methods": ["*"]})
             Scope(doc, scope_path).save(scope_path)
-            session.update(cwd=work, root=root, target=parsed_target, auto=True)
+            session.update(cwd=work, root=root, target=parsed_target, targets=parsed_targets, auto=True)
             second = f" (plus {extra_origin} for cross-origin browser proofs)" if extra_origin else ""
-            self.message(session_id, f"Created signed scope for {host}:{port}{second} at {scope_path}. "
+            count = f", {len(parsed_targets)} hosts" if len(parsed_targets) > 1 else ""
+            self.message(session_id, f"Created signed scope for {host}:{port}{second}{count} at {scope_path}. "
                                      f"Working in {work}.", "scope")
         try:
             provider = self.provider_factory()

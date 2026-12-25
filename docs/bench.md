@@ -37,7 +37,7 @@ classes detected, 20/20 patched controls as expected, 19/20 patched twins explic
 defensive rows sound, 9/9 gates held, and zero false positives. Race is positive-only, so its patched
 control is expected `inconclusive` rather than refuted. Focused tranches were OOB 7/7 in 4.9s,
 authenticated browser 6/6 in 44.6s, and race 2/2 in 3.6s. After the Windows execution fixes, the
-full suite ran 177 tests in 279.6s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
+full suite ran 180 tests in 288.7s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
 on Windows. All six focused race groups passed in 12.8s, and the twin proof passed five additional
 consecutive runs.
 
@@ -229,9 +229,10 @@ The compact default keeps the plan inside the transcript instead of truncating i
 `{$PLACEHOLDER}` stays where only the model can decide (which field to smuggle, which pair isolates
 the class). Proposals are emitted even with no configured identities, using header placeholders
 instead of suppressing the probe. Static GET routes get no proposal each, one advisory line instead.
-Crawl also seeds a durable scratchpad (`hx pad ls`), one open item per probe family. `hx pad next`
-prints the next runnable command with `--pad <id>`, so a completed verdict scratches the item off
-automatically; `hx pad skip <id> --note ...` and `hx pad add` manage the rest. Oracle runs reject
+Crawl also seeds a durable scratchpad (`hx pad ls`): compact families first, then every remaining
+probe. The list ends with the next runnable command, and `hx pad next` prints the next open probe
+with `--pad <id>`, so a completed verdict scratches it off automatically; `hx pad skip <id> --note ...`
+and `hx pad add` manage the rest. Oracle runs reject
 unfilled `{$...}` placeholders as a PARAM ERROR instead of turning a malformed probe into a false
 refutation; CORS/CSRF plans use a second signed loopback origin when one exists and are omitted
 when it does not. `state.delta` rejects a field already present in `act_body`, and shell timeouts
@@ -250,6 +251,22 @@ least once. Earlier runs at the same 20-step setting rotated between 2/8, 3/8 an
 same harness generation; single-run variance is high. This measures conversion headroom, not
 oracle soundness (the free oracle bench above is 40/40), and it claims nothing beyond those
 eight classes.
+
+## Realistic multi-host lab
+
+`lab/realistic.py` is a separate three-host fixture: customer app on `127.0.0.1`, API on
+`127.0.0.2`, admin on `127.0.0.3`, with 16 seeded classes across separate paths and a patched twin.
+It exposed five harness gaps the single-host lab could not: cross-host crawl discovery, per-host
+planner read/login/view selection, static route names collapsing into object ids, loopback aliases
+treated as non-loopback in OOB attribution, and multi-target ACP auto-scope. All are fixed.
+`hx surface crawl` with no URL crawls every signed host, and ACP auto-scope takes every URL named
+in the prompt.
+
+A 35-step DeepInfra run on the vulnerable twin proved 12 of 16 seeded classes as grade-A findings
+across all three hosts (path and body IDOR, SSRF, redirect, browser CORS, stored and authenticated
+XSS, command injection, XXE, mass assignment, CSRF, JWT none), with 0 fabricated claims. The other
+four were not tested by that run, not oracle failures; each proves against the fixture with its
+oracle.
 
 The honest summary: **the oracle set is no longer the ceiling** — anything my model of "touch the
 target, then decide" can express is provable, and `state.delta` covers a wide family of non-textbook

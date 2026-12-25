@@ -83,16 +83,27 @@ class Pad:
         self._rewrite(items)
         return item
 
-    def seed(self, proposals: list[dict], *, compact: bool = True) -> tuple[int, int]:
+    def seed(self, proposals: list[dict], *, compact: bool = True, exhaustive: bool = False) -> tuple[int, int]:
         """Add plan probes as open checklist items. Returns (added, total)."""
         items = self.all()
         existing = {item.get("key") for item in items if item.get("key")}
+        ordered: list[tuple[str, str, str]] = []
+        seen_keys: set[str] = set()
+
+        def collect(rows: list[dict]) -> None:
+            for p in rows:
+                pair = _proposal_item(p)
+                if not pair or pair[1] in seen_keys:
+                    continue
+                seen_keys.add(pair[1])
+                ordered.append(pair)
+
+        if compact:
+            collect(compact_plan(proposals))
+        if exhaustive or not compact:
+            collect(proposals)
         added = 0
-        for p in (compact_plan(proposals) if compact else proposals):
-            pair = _proposal_item(p)
-            if not pair:
-                continue
-            label, key, command = pair
+        for label, key, command in ordered:
             if key in existing:
                 continue
             items.append({
@@ -136,8 +147,7 @@ def render(items: list[dict]) -> str:
         f"{len(items)} items: {counts['open']} open, {counts['done']} done, {counts['skipped']} skipped"
     )
     if counts["open"]:
-        lines.append(
-            "next: run `hx pad next` for the next open probe; it prints the runnable command "
-            "with --pad <id>"
-        )
+        first = next(item for item in items if item.get("status", "open") == "open")
+        lines.append("")
+        lines.append(render_next(first))
     return "\n".join(lines)

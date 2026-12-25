@@ -27,6 +27,8 @@ Windows Git Bash: prefix commands with `MSYS_NO_PATHCONV=1`.
 
 Same test against `--patched`: claim dies.
 
+Multi-host demo: `python3 lab/realistic.py --port 18090` starts a customer app on `127.0.0.1`, API on `127.0.0.2` and admin console on `127.0.0.3`, with separate bugs across paths. `make demo-realistic` runs the agent across all three hosts.
+
 ## Supported vulnerabilities
 
 | Vuln | Oracle | Grade | Proof required |
@@ -85,7 +87,7 @@ make check     # free, no API cost
 | Seeded bugs detected | 20/20 |
 | Patched controls correct | 20/20 |
 | False positives | 0 |
-| Tests | 177 passed, 1 POSIX-only skip |
+| Tests | 180 passed, 1 POSIX-only skip |
 
 Model track, 8 newest classes, 20 steps each:
 
@@ -130,6 +132,6 @@ python3 -m hx run -p "Map http://127.0.0.1:8080 and prove what you can" --max-st
 - Optional: `mitmproxy` for HTTPS bodies
 - Full bench: POSIX shell + Chrome, Chromium, or Edge
 - Steps: 100 by default for `hx run`, 20 for bench measurement. Set with `--max-steps N`, `HX_MAX_STEPS=N`, or inside hx itself: `hx config set max_steps 80` (applies next turn, even mid-run)
-- Scratchpad: crawl seeds one open item per probe family; `hx pad next` prints the next runnable probe with `--pad <id>`, which scratches it off after the verdict; `hx pad ls`, `hx pad skip <id> --note ...`, and `hx pad add <text>` manage the rest
+- Scratchpad: crawl seeds an exhaustive checklist, compact families first then every remaining probe; `hx pad ls` shows it with the next runnable command, and `hx pad next` prints that probe with `--pad <id>`, which scratches it off after the verdict; `hx pad skip <id> --note ...` and `hx pad add <text>` manage the rest
 
 Long version: [docs/bench.md](docs/bench.md)
