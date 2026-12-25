@@ -507,6 +507,12 @@ def cmd_doctor(args) -> int:
     except ScopeError as e:
         check("scope", False, str(e))
     check("browser", bool(oracles.browser_executable()), "xss.execute falls back to markup grade B without it")
+    from .acp import AcpServer  # noqa: F401 - import proves the ACP entry point loads
+
+    cap = _max_steps(args, 100)
+    check("acp", True, f"hx acp ready for T3 Code; step cap {cap} (flag > env > config > default)")
+    check("provider", any(os.environ.get(k) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MISTRAL_API_KEY")),
+          "a provider API key is set (name only, value never printed)")
     check("key", os.path.exists(os.path.join(root, "key")), "evidence signature key")
     check("proxy", True, "--egress-proxy for HTTP attribution; --mitm for HTTPS bodies + HAR")
     from .mitm import available as mitm_ok
