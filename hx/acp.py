@@ -28,10 +28,37 @@ from .evidence import Evidence
 from .ledger import Ledger
 from .loop import run_agent
 from .provider import build
-from .scope import Scope, default_scope_doc
+from .scope import Scope, default_scope_doc, scope_from_proposal
 from .surface import Surface
 
 VERSION = "0.1.0"
+
+SCOPE_SYSTEM = """You draft the signed scope for a proof-first security harness from the user's request only.
+Return ONLY one JSON object, no prose:
+{"targets":[{"host":"...","port":443,"paths":["/*"],"methods":["*"]}],
+ "deny":[{"host":"*.example.com","paths":["/logout"],"methods":["POST"]}]}
+Rules:
+- Only include hosts explicitly named in the request, or a wildcard *.domain when the request names
+  the base domain, the wildcard itself, or at least two of its subdomains.
+- Preserve ports from the request; use 443 for https and 80 for http when no port is given.
+- Use deny for exclusions the user asks for: paths, methods, hosts or networks. Deny only narrows.
+- Never use host "*" as an allow target, never invent unrelated hosts, and never include signatures,
+  identities, credentials, or safety deny networks; the harness adds those.
+- Return JSON only."""
+
+
+def _extract_json(text: str) -> dict:
+    raw = (text or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+    start, end = raw.find("{"), raw.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("no JSON object in scope proposal")
+    proposal = json.loads(raw[start:end + 1])
+    if not isinstance(proposal, dict):
+        raise ValueError("scope proposal must be a JSON object")
+    return proposal
 
 
 class _Cancelled(Exception):
@@ -204,16 +231,22 @@ class AcpServer:
                 return root, os.path.dirname(root)
         return candidates[0], cwd
 
+    @staticmethod
+    def _core_request(text: str) -> str:
+        """Strip T3's instruction wrapper so scope and target parsing see the user's request."""
+        start, end = text.find("<user_request>"), text.find("</user_request>")
+        if start != -1 and end > start:
+            text = text[start + len("<user_request>"):end]
+        return text.replace(
+            "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]", ""
+        ).strip()
+
     def _history_context(self, root: str, session_id: str) -> str:
         """Trimmed prior turns for the model. T3 wraps every prompt in a large
         instruction block; keep only the <user_request> core, capped."""
         parts = []
         for row in self._history(root, session_id):
-            body = row["text"]
-            start, end = body.find("<user_request>"), body.find("</user_request>")
-            if start != -1 and end > start:
-                body = body[start + len("<user_request>"):end].strip()
-            body = body.replace("[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]", "").strip()
+            body = self._core_request(row["text"])
             parts.append(f"[{row.get('role')}] {body[:1500]}")
         joined = "\n".join(parts)
         return joined[-12000:] if len(joined) > 12000 else joined
@@ -249,7 +282,7 @@ class AcpServer:
         found: list[tuple[str, int]] = []
 
         def add(host: str, port: int) -> None:
-            item = (host.lower(), int(port))
+            item = (host.rstrip(".").lower(), int(port))
             if item not in found and len(found) < 8:
                 found.append(item)
 
@@ -288,6 +321,41 @@ class AcpServer:
                     parts.append(text)
         return "\n".join(parts).strip()
 
+    @staticmethod
+    def _deterministic_scope(parsed_targets: list[tuple[str, int]]) -> dict:
+        host, port = parsed_targets[0]
+        doc = default_scope_doc(host, port)
+        for extra_host, extra_port in parsed_targets[1:]:
+            doc["targets"].append({
+                "host": extra_host, "port": extra_port, "paths": ["/*"], "methods": ["*"],
+            })
+        return doc
+
+    @staticmethod
+    def _add_loopback_origin(doc: dict, parsed_targets: list[tuple[str, int]]) -> str | None:
+        if len(parsed_targets) != 1:
+            return None
+        host, _port = parsed_targets[0]
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return None
+        other = "127.0.0.1" if host == "localhost" else "localhost"
+        if any(t.get("host") == other for t in doc.get("targets", [])):
+            return None
+        first = next((t for t in doc.get("targets", []) if t.get("host") == host), None)
+        if not first:
+            return None
+        extra = dict(first)
+        extra["host"] = other
+        doc.setdefault("targets", []).append(extra)
+        return other
+
+    def _propose_scope(self, provider, core_text: str, parsed_targets: list[tuple[str, int]]) -> dict:
+        hints = "\n".join(f"- {host}:{port}" for host, port in parsed_targets)
+        message = f"User request:\n{core_text}\n\nExplicit targets detected:\n{hints}"
+        resp = provider.complete(SCOPE_SYSTEM, [{"role": "user", "content": message}], [])
+        proposal = _extract_json(resp.text)
+        return scope_from_proposal(proposal, parsed_targets, core_text)
+
     def _session_prompt(self, params: dict) -> dict:
         session_id = params.get("sessionId")
         session = self.sessions.get(session_id or "")
@@ -297,13 +365,19 @@ class AcpServer:
         if not text:
             self.message(session_id, "Empty prompt.", "empty")
             return {"stopReason": "end_turn"}
+        core_text = self._core_request(text)
         root = session["root"]
         scope_path = os.path.join(root, "scope.json")
-        parsed_targets = self._prompt_targets(text)
+        parsed_targets = self._prompt_targets(core_text)
         parsed_target = parsed_targets[0] if parsed_targets else None
-        previous_targets = session.get("targets") or ([session["target"]] if session.get("target") else [])
-        switching = bool(session.get("auto") and parsed_targets
-                         and not set(parsed_targets).issubset(set(previous_targets)))
+        switching = False
+        if session.get("auto") and parsed_targets and os.path.exists(scope_path):
+            try:
+                switching = not all(Scope.load(scope_path).covers(host, port)
+                                    for host, port in parsed_targets)
+            except Exception:  # noqa: BLE001
+                switching = True
+        provider = None
         if switching or not os.path.exists(scope_path):
             if parsed_target is None:
                 self.message(
@@ -317,23 +391,26 @@ class AcpServer:
             host, port = parsed_target
             work, root = self._target_workdir(host, port)
             scope_path = os.path.join(root, "scope.json")
-            doc = default_scope_doc(host, port)
-            for extra_host, extra_port in parsed_targets[1:]:
-                doc["targets"].append({
-                    "host": extra_host, "port": extra_port, "paths": ["/*"], "methods": ["*"],
-                })
-            extra_origin = None
-            if len(parsed_targets) == 1 and host in ("127.0.0.1", "localhost", "::1"):
-                extra_origin = "127.0.0.1" if host == "localhost" else "localhost"
-                doc["targets"].append({"host": extra_origin, "port": port, "paths": ["/*"], "methods": ["*"]})
+            source = "deterministic fallback"
+            doc = None
+            try:
+                provider = self.provider_factory()
+                doc = self._propose_scope(provider, core_text, parsed_targets)
+                source = f"model proposal: {len(doc['targets'])} target(s), {len(doc['deny'])} deny rule(s)"
+            except Exception as e:  # noqa: BLE001 - model scope is advisory; deterministic scope is the fallback
+                doc = self._deterministic_scope(parsed_targets)
+                if provider is not None:
+                    source = f"deterministic fallback ({str(e)[:160]})"
+            extra_origin = self._add_loopback_origin(doc, parsed_targets)
             Scope(doc, scope_path).save(scope_path)
             session.update(cwd=work, root=root, target=parsed_target, targets=parsed_targets, auto=True)
             second = f" (plus {extra_origin} for cross-origin browser proofs)" if extra_origin else ""
             count = f", {len(parsed_targets)} hosts" if len(parsed_targets) > 1 else ""
             self.message(session_id, f"Created signed scope for {host}:{port}{second}{count} at {scope_path}. "
-                                     f"Working in {work}.", "scope")
+                                     f"Working in {work}. Scope source: {source}.", "scope")
         try:
-            provider = self.provider_factory()
+            if provider is None:
+                provider = self.provider_factory()
         except Exception as e:  # noqa: BLE001
             self.message(session_id, f"Provider unavailable: {e}", "provider")
             return {"stopReason": "refusal"}

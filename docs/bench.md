@@ -37,7 +37,7 @@ classes detected, 20/20 patched controls as expected, 19/20 patched twins explic
 defensive rows sound, 9/9 gates held, and zero false positives. Race is positive-only, so its patched
 control is expected `inconclusive` rather than refuted. Focused tranches were OOB 7/7 in 4.9s,
 authenticated browser 6/6 in 44.6s, and race 2/2 in 3.6s. After the Windows execution fixes, the
-full suite ran 180 tests in 288.7s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
+full suite ran 185 tests in 291.8s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
 on Windows. All six focused race groups passed in 12.8s, and the twin proof passed five additional
 consecutive runs.
 
@@ -251,6 +251,15 @@ least once. Earlier runs at the same 20-step setting rotated between 2/8, 3/8 an
 same harness generation; single-run variance is high. This measures conversion headroom, not
 oracle soundness (the free oracle bench above is 40/40), and it claims nothing beyond those
 eight classes.
+
+## Model-drafted scope
+
+When ACP has no signed scope, it asks the model for a JSON scope draft from the user request only.
+The model can add subdomain wildcards (only when the request names the base domain, the wildcard
+itself, or at least two subdomains), restrict paths/methods, and add deny exceptions by host,
+network, path and method. The harness rejects unrelated hosts, keeps mandatory metadata and
+private-network denies, signs the result, and falls back to the deterministic scope if the draft
+is invalid or the call fails. Deny exceptions are enforced in `Scope.resolve`.
 
 ## Realistic multi-host lab
 

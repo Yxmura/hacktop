@@ -87,7 +87,7 @@ make check     # free, no API cost
 | Seeded bugs detected | 20/20 |
 | Patched controls correct | 20/20 |
 | False positives | 0 |
-| Tests | 180 passed, 1 POSIX-only skip |
+| Tests | 185 passed, 1 POSIX-only skip |
 
 Model track, 8 newest classes, 20 steps each:
 
@@ -105,7 +105,7 @@ Latest authorized run; `authxss` proved in an earlier 20-step run, so all eight 
 Hacktop speaks ACP over stdio. T3 Code launches it as a local ACP command and streams the run into a thread.
 
 1. Install in the repo: `pip install -e .`
-2. In the target directory: `python3 -m hx init --target <host:port>` (prompts refuse without a signed scope)
+2. Optional: in the target directory `python3 -m hx init --target <host:port>` creates a scope up front. With no scope, the first prompt naming target URLs asks the model to draft one from your request, including subdomain wildcards and path/method exceptions; the harness rejects widening beyond the hosts you named, adds mandatory safety denies, signs it, or falls back to a deterministic scope
 3. Print your exact fields: `python3 -m hx acp --print-t3-config --provider openai --model <model>`
 4. T3 Code: Settings → Providers → Add provider → Local ACP command, copy the printed rows
 

@@ -156,6 +156,44 @@ class ScopeTest(unittest.TestCase):
             self.assertFalse(scope.resolve("app.test", 443, "/admin", "GET").allow)
             self.assertFalse(scope.resolve("app.test", 443, "/api/v1/x", "DELETE").allow)
 
+    def test_wildcard_hosts_and_path_method_exceptions(self):
+        doc = default_scope_doc("*.acme.test", 443)
+        doc["targets"][0]["methods"] = ["GET", "POST"]
+        doc["deny"] = [
+            {"host": "*.acme.test", "paths": ["/logout"], "methods": ["POST"]},
+            {"host": "billing.acme.test", "paths": ["/*"]},
+        ]
+        scope = Scope(doc)
+        self.assertTrue(scope.resolve("app.acme.test", 443, "/account", "GET").allow)
+        self.assertTrue(scope.resolve("acme.test", 443, "/account", "GET").allow)
+        self.assertFalse(scope.resolve("app.acme.test", 443, "/logout", "POST").allow)
+        self.assertTrue(scope.resolve("app.acme.test", 443, "/logout", "GET").allow)
+        self.assertFalse(scope.resolve("billing.acme.test", 443, "/account", "GET").allow)
+        self.assertFalse(scope.resolve("evil-acme.test", 443, "/", "GET").allow)
+
+    def test_scope_from_proposal_validates_wildcards_and_keeps_safety_denies(self):
+        from hx.scope import scope_from_proposal
+
+        with self.assertRaisesRegex(ScopeError, "not authorized"):
+            scope_from_proposal(
+                {"targets": [{"host": "*.acme.test", "port": 443}]},
+                [("app.acme.test", 443)],
+                "Assess https://app.acme.test",
+            )
+        doc = scope_from_proposal(
+            {
+                "targets": [{"host": "*.acme.test", "port": 443, "paths": ["/*"], "methods": ["GET", "POST"]}],
+                "deny": [{"host": "*.acme.test", "paths": ["/logout"], "methods": ["POST"]}],
+            },
+            [("acme.test", 443)],
+            "Assess https://acme.test and *.acme.test, excluding POST /logout",
+        )
+        scope = Scope(doc)
+        self.assertTrue(scope.resolve("app.acme.test", 443, "/account", "GET").allow)
+        self.assertFalse(scope.resolve("app.acme.test", 443, "/logout", "POST").allow)
+        self.assertFalse(scope.resolve("169.254.169.254", 80, "/latest/meta-data").allow)
+        self.assertFalse(scope.resolve("10.0.0.1", 80, "/").allow)
+
 
 class EvidenceTest(unittest.TestCase):
     def test_chain_detects_edits(self):
@@ -2230,7 +2268,10 @@ class AcpTest(unittest.TestCase):
         self.assertEqual(AcpServer._prompt_target("assess https://example.com/path"), ("example.com", 443))
         self.assertEqual(AcpServer._prompt_target("assess http://example.com:8080/x"), ("example.com", 8080))
         self.assertIsNone(AcpServer._prompt_target("hello there"))
-        script = [Resp("checking", [ToolCall("c1", "bash", {"cmd": "echo hi"})], {"in": 1, "out": 1}),
+        scope_json = json.dumps({"targets": [{"host": "127.0.0.1", "port": 18090,
+                                              "paths": ["/*"], "methods": ["*"]}]})
+        script = [Resp(scope_json, [], {"in": 1, "out": 1}),
+                  Resp("checking", [ToolCall("c1", "bash", {"cmd": "echo hi"})], {"in": 1, "out": 1}),
                   Resp("done", [], {"in": 1, "out": 1})]
         msgs = self._run_acp(self._handshake() + [
             {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
@@ -2243,6 +2284,7 @@ class AcpTest(unittest.TestCase):
                  if m.get("method") == "session/update"
                  and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
         self.assertTrue(any("Created signed scope for 127.0.0.1:18090" in t for t in texts))
+        self.assertTrue(any("Scope source: model proposal" in t for t in texts))
         self.assertTrue(any("Working in" in t and "hacktop-acp" in t.replace("\\", "/") for t in texts),
                         "auto-scoped sessions work in a distinct temp dir per target")
         self.assertFalse(os.path.exists(os.path.join(self._last_tmp, ".hx", "scope.json")),
@@ -2264,7 +2306,18 @@ class AcpTest(unittest.TestCase):
             AcpServer._prompt_targets("app http://127.0.0.1:18090 api http://127.0.0.2:18090 admin http://127.0.0.3:18090"),
             [("127.0.0.1", 18090), ("127.0.0.2", 18090), ("127.0.0.3", 18090)],
         )
-        script = [Resp("checking", [ToolCall("c1", "bash", {"cmd": "echo multi"})], {"in": 1, "out": 1}),
+        self.assertEqual(
+            AcpServer._prompt_targets("Assess https://app.acme.test and https://api.acme.test."),
+            [("app.acme.test", 443), ("api.acme.test", 443)],
+            "sentence punctuation must not become part of the host",
+        )
+        scope_json = json.dumps({"targets": [
+            {"host": "127.0.0.1", "port": 18090, "paths": ["/*"], "methods": ["*"]},
+            {"host": "127.0.0.2", "port": 18090, "paths": ["/*"], "methods": ["*"]},
+            {"host": "127.0.0.3", "port": 18090, "paths": ["/*"], "methods": ["*"]},
+        ]})
+        script = [Resp(scope_json, [], {"in": 1, "out": 1}),
+                  Resp("checking", [ToolCall("c1", "bash", {"cmd": "echo multi"})], {"in": 1, "out": 1}),
                   Resp("done", [], {"in": 1, "out": 1})]
         msgs = self._run_acp(self._handshake() + [
             {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
@@ -2282,9 +2335,66 @@ class AcpTest(unittest.TestCase):
         scope = Scope.load(scope_path)
         self.assertEqual({t.host for t in scope.targets}, {"127.0.0.1", "127.0.0.2", "127.0.0.3"})
 
+    def test_acp_model_scope_proposal_can_add_wildcard_and_path_method_exception(self):
+        from hx.scope import Scope
+
+        proposal = {
+            "targets": [{"host": "*.acme.test", "port": 443, "paths": ["/*"], "methods": ["GET", "POST"]}],
+            "deny": [{"host": "*.acme.test", "paths": ["/logout"], "methods": ["POST"]}],
+        }
+        script = [Resp(json.dumps(proposal), [], {"in": 1, "out": 1}),
+                  Resp("checking", [ToolCall("c1", "bash", {"cmd": "echo scope"})], {"in": 1, "out": 1}),
+                  Resp("done", [], {"in": 1, "out": 1})]
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text":
+                        "Assess https://acme.test and *.acme.test. Exclude POST /logout on every host."}]}},
+        ], script, with_scope=False)
+        by_id = {m.get("id"): m for m in msgs if "id" in m}
+        self.assertEqual(by_id[3]["result"], {"stopReason": "end_turn"})
+        texts = [m["params"]["update"]["content"]["text"] for m in msgs
+                 if m.get("method") == "session/update"
+                 and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
+        msg = next(t for t in texts if "Created signed scope" in t)
+        self.assertIn("Scope source: model proposal", msg)
+        scope_path = msg.split(" at ", 1)[1].split(". Working in ", 1)[0]
+        scope = Scope.load(scope_path)
+        self.assertEqual(scope.targets[0].host, "*.acme.test")
+        self.assertTrue(scope.resolve("app.acme.test", 443, "/account", "GET").allow)
+        self.assertFalse(scope.resolve("app.acme.test", 443, "/logout", "POST").allow)
+        self.assertTrue(scope.resolve("app.acme.test", 443, "/logout", "GET").allow)
+        self.assertFalse(scope.resolve("evil.test", 443, "/", "GET").allow)
+
+    def test_acp_invalid_or_widening_scope_proposal_falls_back_to_deterministic(self):
+        from hx.scope import Scope
+
+        proposal = {"targets": [{"host": "evil.test", "port": 443, "paths": ["/*"], "methods": ["*"]}]}
+        script = [Resp(json.dumps(proposal), [], {"in": 1, "out": 1}),
+                  Resp("checking", [ToolCall("c1", "bash", {"cmd": "echo safe"})], {"in": 1, "out": 1}),
+                  Resp("done", [], {"in": 1, "out": 1})]
+        msgs = self._run_acp(self._handshake() + [
+            {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+             "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "Assess http://127.0.0.1:18090"}]}},
+        ], script, with_scope=False)
+        texts = [m["params"]["update"]["content"]["text"] for m in msgs
+                 if m.get("method") == "session/update"
+                 and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
+        msg = next(t for t in texts if "Created signed scope" in t)
+        self.assertIn("deterministic fallback", msg)
+        scope_path = msg.split(" at ", 1)[1].split(". Working in ", 1)[0]
+        scope = Scope.load(scope_path)
+        self.assertNotIn("evil.test", {t.host for t in scope.targets})
+        self.assertEqual({t.host for t in scope.targets}, {"127.0.0.1", "localhost"})
+
     def test_acp_auto_session_switches_workdir_on_new_target(self):
-        script = [Resp("a", [ToolCall("c1", "bash", {"cmd": "echo one"})], {"in": 1, "out": 1}),
+        scope1 = json.dumps({"targets": [{"host": "127.0.0.1", "port": 18090,
+                                          "paths": ["/*"], "methods": ["*"]}]})
+        scope2 = json.dumps({"targets": [{"host": "127.0.0.1", "port": 18091,
+                                          "paths": ["/*"], "methods": ["*"]}]})
+        script = [Resp(scope1, [], {"in": 1, "out": 1}),
+                  Resp("a", [ToolCall("c1", "bash", {"cmd": "echo one"})], {"in": 1, "out": 1}),
                   Resp("done1", [], {"in": 1, "out": 1}),
+                  Resp(scope2, [], {"in": 1, "out": 1}),
                   Resp("b", [ToolCall("c2", "bash", {"cmd": "echo two"})], {"in": 1, "out": 1}),
                   Resp("done2", [], {"in": 1, "out": 1})]
         msgs = self._run_acp(self._handshake() + [
@@ -3465,6 +3575,16 @@ class ProviderWireTest(unittest.TestCase):
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
+
+    def test_tool_free_scope_call_omits_empty_tools_field(self):
+        from hx.provider import AnthropicProvider, OpenAIProvider
+
+        _Wire.reply = (200, {"choices": [{"message": {"content": "{}"}}], "usage": {}})
+        OpenAIProvider("m", "k", base=self.base).complete("sys", [{"role": "user", "content": "scope"}], [])
+        self.assertNotIn("tools", _Wire.seen["body"])
+        _Wire.reply = (200, {"content": [{"type": "text", "text": "{}"}], "usage": {}})
+        AnthropicProvider("m", "k", base=self.base).complete("sys", [{"role": "user", "content": "scope"}], [])
+        self.assertNotIn("tools", _Wire.seen["body"])
 
     def test_openai_adapter_sends_parameters_and_parses_the_call(self):
         from hx.provider import OpenAIProvider

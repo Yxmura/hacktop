@@ -72,6 +72,16 @@ class Target:
         return host == self.host.lower()
 
 
+def _host_match(pattern: str, host: str) -> bool:
+    host = host.lower().strip("[]")
+    pattern = pattern.lower().strip("[]")
+    if pattern in ("*", ""):
+        return True
+    if pattern.startswith("*."):
+        return host == pattern[2:] or host.endswith(pattern[1:])
+    return host == pattern
+
+
 def _path_match(pattern: str, path: str) -> bool:
     if pattern in ("*", "/*", ""):
         return True
@@ -97,6 +107,7 @@ class Scope:
         ]
         self.deny_networks = []
         self.deny_hosts = []
+        self.deny_rules = []
         for entry in doc.get("deny", []):
             self._add_deny(entry)
         self.identities = doc.get("identities", {})
@@ -132,14 +143,44 @@ class Scope:
 
     # ---------- decisions ----------
 
-    def _add_deny(self, entry: str) -> None:
+    def _add_deny(self, entry) -> None:
+        if isinstance(entry, dict):
+            host = str(entry.get("host") or "").lower().strip()
+            network = entry.get("network")
+            if network:
+                try:
+                    network = ipaddress.ip_network(str(network), strict=False)
+                except ValueError:
+                    host = host or str(network).lower()
+                    network = None
+            port = entry.get("port")
+            try:
+                port = int(port) if port not in (None, "") else None
+            except (TypeError, ValueError):
+                port = None
+            paths = entry.get("paths") or ["/*"]
+            if isinstance(paths, str):
+                paths = [paths]
+            methods = entry.get("methods") or ["*"]
+            if isinstance(methods, str):
+                methods = [methods]
+            self.deny_rules.append({
+                "host": host or None,
+                "network": network,
+                "port": port,
+                "paths": [str(p) for p in paths],
+                "methods": [str(m).upper() for m in methods],
+            })
+            return
+        entry = str(entry)
         try:
             self.deny_networks.append(ipaddress.ip_network(entry, strict=False))
         except ValueError:
             self.deny_hosts.append(entry.lower())
 
-    def _denied(self, host: str) -> str | None:
+    def _denied(self, host: str, port: int | None = None, path: str = "/", method: str = "GET") -> str | None:
         host = host.lower().strip("[]")
+        ip = None
         try:
             ip = ipaddress.ip_address(host)
             for net in METADATA_NETS:
@@ -151,9 +192,36 @@ class Scope:
         except ValueError:
             pass
         for h in self.deny_hosts:
-            if host == h or (h.startswith("*.") and host.endswith(h[1:])):
+            if _host_match(h, host):
                 return f"deny:host({h})"
+        for rule in self.deny_rules:
+            if rule["network"] is not None:
+                if ip is None or ip not in rule["network"]:
+                    continue
+            elif rule["host"]:
+                if not _host_match(rule["host"], host):
+                    continue
+            if rule["port"] is not None and port is not None and int(rule["port"]) != int(port):
+                continue
+            if not any(_path_match(p, path) for p in rule["paths"]):
+                continue
+            methods = [m.upper() for m in rule["methods"]]
+            if "*" not in methods and method.upper() not in methods:
+                continue
+            label = str(rule["network"]) if rule["network"] is not None else rule["host"]
+            return f"deny:rule({label})"
         return None
+
+    def covers(self, host: str, port: int | None = None) -> bool:
+        """True when an allow target covers this host/port, regardless of path or deny rules."""
+        host = (host or "").lower().strip("[]")
+        for target in self.targets:
+            if not target._match_host(host):
+                continue
+            if target.port and port and int(target.port) != int(port):
+                continue
+            return True
+        return False
 
     def authorization_problem(self) -> str | None:
         """A signed scope with a time window is only valid inside that window."""
@@ -180,7 +248,7 @@ class Scope:
         problem = self.authorization_problem()
         if problem:
             return Decision(False, problem, target)
-        denied = self._denied(host)
+        denied = self._denied(host, port, path, method)
         if denied:
             return Decision(False, denied, target)
         for i, t in enumerate(self.targets):
@@ -283,3 +351,129 @@ def default_scope_doc(host: str = "127.0.0.1", port: int = 8080) -> dict:
         },
         "data_handling": {"pii": "redact", "retention_days": 30},
     }
+
+
+def _proposal_port(value, label: str) -> int:
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        raise ScopeError(f"{label}: port must be an integer") from None
+    if not 1 <= port <= 65535:
+        raise ScopeError(f"{label}: port out of range")
+    return port
+
+
+def _proposal_paths(value, label: str) -> list[str]:
+    paths = value if value is not None else ["/*"]
+    if not isinstance(paths, list) or not paths or len(paths) > 20:
+        raise ScopeError(f"{label}: paths must be a non-empty list of at most 20 patterns")
+    out = []
+    for path in paths:
+        if not isinstance(path, str) or not path or (not path.startswith("/") and path != "*"):
+            raise ScopeError(f"{label}: bad path pattern {path!r}")
+        out.append(path)
+    return out
+
+
+def _proposal_methods(value, label: str) -> list[str]:
+    methods = value if value is not None else ["*"]
+    if not isinstance(methods, list) or not methods or len(methods) > 20:
+        raise ScopeError(f"{label}: methods must be a non-empty list of at most 20 values")
+    out = []
+    for method in methods:
+        if not isinstance(method, str) or not re.fullmatch(r"\*|[A-Za-z]+", method):
+            raise ScopeError(f"{label}: bad method {method!r}")
+        out.append(method.upper())
+    return out
+
+
+def scope_from_proposal(proposal: dict, prompt_targets: list[tuple[str, int]], prompt_text: str) -> dict:
+    """Validate a model-drafted scope against hosts the user explicitly named, then build the signed doc.
+
+    The model may narrow paths/methods or add deny exceptions freely, and may use a subdomain wildcard
+    only when the request names the base domain, the wildcard itself, or two of its subdomains. It can
+    never invent an unrelated host or remove the harness's mandatory deny networks.
+    """
+    if not isinstance(proposal, dict):
+        raise ScopeError("scope proposal must be a JSON object")
+    raw_targets = proposal.get("targets")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise ScopeError("scope proposal needs at least one target")
+    if len(raw_targets) > 16:
+        raise ScopeError("scope proposal has too many targets")
+    prompt_targets = [(str(host).lower(), int(port)) for host, port in prompt_targets]
+    prompt_hosts = {host for host, _ in prompt_targets}
+    prompt_lower = (prompt_text or "").lower()
+    targets: list[dict] = []
+    for raw in raw_targets:
+        if not isinstance(raw, dict):
+            raise ScopeError("each target must be a JSON object")
+        host = str(raw.get("host") or "").strip().lower()
+        if not host or host == "*" or any(ch in host for ch in " /\\"):
+            raise ScopeError(f"bad target host {host!r}")
+        if host.startswith("*."):
+            suffix = host[2:]
+            if not suffix or "*" in suffix:
+                raise ScopeError(f"bad wildcard host {host!r}")
+            subs = {h for h in prompt_hosts if h.endswith("." + suffix)}
+            allowed = (f"*.{suffix}" in prompt_lower) or (suffix in prompt_hosts) or len(subs) >= 2
+            if not allowed:
+                raise ScopeError(f"wildcard {host!r} is not authorized by the request")
+        elif "*" in host or host not in prompt_hosts:
+            raise ScopeError(f"target {host!r} is not named in the request")
+        port_value = raw.get("port")
+        if port_value is None:
+            matches = [
+                p for h, p in prompt_targets
+                if h == host or (host.startswith("*.") and (h == host[2:] or h.endswith(host[1:])))
+            ]
+            if len(set(matches)) != 1:
+                raise ScopeError(f"target {host!r} needs an explicit port")
+            port_value = matches[0]
+        port = _proposal_port(port_value, f"target {host}")
+        paths = _proposal_paths(raw.get("paths"), f"target {host}")
+        methods = _proposal_methods(raw.get("methods"), f"target {host}")
+        existing = next((t for t in targets if t["host"] == host and t["port"] == port), None)
+        if existing:
+            existing["paths"] = list(dict.fromkeys(existing["paths"] + paths))
+            existing["methods"] = list(dict.fromkeys(existing["methods"] + methods))
+        else:
+            targets.append({"host": host, "port": port, "paths": paths, "methods": methods})
+
+    doc = default_scope_doc(targets[0]["host"], targets[0]["port"])
+    doc["targets"] = targets
+    raw_deny = proposal.get("deny") or []
+    if not isinstance(raw_deny, list) or len(raw_deny) > 32:
+        raise ScopeError("scope deny must be a list of at most 32 rules")
+    for entry in raw_deny:
+        if isinstance(entry, str):
+            text = entry.strip()
+            if not text or text == "*" or any(ch in text for ch in " /\\"):
+                raise ScopeError(f"bad deny entry {entry!r}")
+            if text not in doc["deny"]:
+                doc["deny"].append(text)
+            continue
+        if not isinstance(entry, dict):
+            raise ScopeError("deny rules must be strings or objects")
+        host = str(entry.get("host") or "").strip().lower()
+        network = entry.get("network")
+        if not host and not network:
+            raise ScopeError("deny rule needs host or network")
+        if host and any(ch in host for ch in " /\\"):
+            raise ScopeError(f"bad deny host {host!r}")
+        if network:
+            try:
+                ipaddress.ip_network(str(network), strict=False)
+            except ValueError:
+                raise ScopeError(f"bad deny network {network!r}") from None
+        rule: dict = {}
+        if host:
+            rule["host"] = host
+        else:
+            rule["network"] = str(network)
+        if entry.get("port") is not None:
+            rule["port"] = _proposal_port(entry.get("port"), "deny rule")
+        rule["paths"] = _proposal_paths(entry.get("paths"), "deny rule")
+        rule["methods"] = _proposal_methods(entry.get("methods"), "deny rule")
+        doc["deny"].append(rule)
+    return doc

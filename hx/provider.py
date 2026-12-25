@@ -134,8 +134,12 @@ class AnthropicProvider(Provider):
             "max_tokens": 8192,
             "system": system,
             "messages": self._messages(messages),
-            "tools": [{"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]} for t in tools],
         }
+        if tools:
+            payload["tools"] = [
+                {"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]}
+                for t in tools
+            ]
         data = _post(
             self.base + "/v1/messages",
             payload,
@@ -163,8 +167,9 @@ class OpenAIProvider(Provider):
         payload = {
             "model": self.model,
             "messages": openai_messages(system, messages),
-            "tools": openai_tools(tools),
         }
+        if tools:
+            payload["tools"] = openai_tools(tools)
         data = _post(self.base + "/chat/completions", payload, {"authorization": f"Bearer {self.key}"})
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
