@@ -32,12 +32,12 @@ traceback, `robots.txt` advertising a 404, and command/XML reflection without a 
 innocent words, public GraphQL/browser-XSS/browser-CORS objects, an OOB hit without its control, and
 command/XML URL detonators that fire both arms.
 
-The latest free full run on 2026-12-24 (real Chrome 159) was **40/40 sound in 99.6s**: 20/20 seeded
+The latest free full run on 2026-12-25 (real Chrome 159) was **40/40 sound in 78.7s**: 20/20 seeded
 classes detected, 20/20 patched controls as expected, 19/20 patched twins explicitly refuted, 3/3
 defensive rows sound, 9/9 gates held, and zero false positives. Race is positive-only, so its patched
 control is expected `inconclusive` rather than refuted. Focused tranches were OOB 7/7 in 4.9s,
 authenticated browser 6/6 in 44.6s, and race 2/2 in 3.6s. After the Windows execution fixes, the
-full suite ran 146 tests in 221.2s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
+full suite ran 147 tests in 223.4s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
 on Windows. All six focused race groups passed in 12.8s, and the twin proof passed five additional
 consecutive runs.
 

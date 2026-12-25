@@ -1262,6 +1262,8 @@ class ExecTest(unittest.TestCase):
             self.assertEqual(types[-1], "run.end")
             tool_msgs = [m for m in provider.calls[-1] if m["role"] == "tool"]
             self.assertIn("hello-from-loop", tool_msgs[0]["content"])
+            self.assertIn("steps_left=3", tool_msgs[0]["content"])
+            self.assertIn("verdictless=0", tool_msgs[0]["content"])
 
 
 class DefenseOracleTest(unittest.TestCase):
@@ -1642,6 +1644,56 @@ class PlanTest(unittest.TestCase):
         self.assertTrue(proposals)
         self.assertTrue(all(p["params"].get("identity_a", "alice") == "alice" for p in proposals))
 
+    def test_plan_proposes_oob_browser_race_and_body_probes(self):
+        from hx.surface import Entry, plan
+
+        entries = [
+            Entry(key="a", scheme="http", host="h", port=8000, method="POST",
+                  template="/coupon/{id}/redeem", params=["token"], identities=["alice", "bob"]),
+            Entry(key="b", scheme="http", host="h", port=8000, method="GET",
+                  template="/ping", params=["host"], identities=["alice"]),
+            Entry(key="c", scheme="http", host="h", port=8000, method="POST",
+                  template="/parse", params=["xml"], identities=["alice"]),
+            Entry(key="d", scheme="http", host="h", port=8000, method="POST",
+                  template="/api/profile", params=["id"], identities=["alice", "bob"]),
+            Entry(key="e", scheme="http", host="h", port=8000, method="GET",
+                  template="/api/me", params=[], identities=["alice"]),
+            Entry(key="f", scheme="http", host="h", port=8000, method="POST",
+                  template="/comment", params=["comment"], identities=["alice"]),
+            Entry(key="g", scheme="http", host="h", port=8000, method="POST",
+                  template="/settings", params=["email"], identities=["alice"]),
+        ]
+        proposals = plan(entries, identities=["alice", "bob"])
+        by_oracle = {}
+        for p in proposals:
+            by_oracle.setdefault(p["oracle"], []).append(p)
+
+        race = by_oracle["race.limit"][0]["params"]
+        self.assertEqual(race["path"], "/coupon/{race}/redeem")
+        self.assertEqual(race["read_path"], "/coupon/{race}")
+
+        oob = {p["params"]["kind"]: p["params"] for p in by_oracle["oob.inject"]}
+        self.assertEqual(set(oob), {"cmd", "xxe"})
+        self.assertIn("host={payload}", oob["cmd"]["url_template"])
+        ping_templates = [p["params"].get("url_template", "") for p in proposals
+                          if str(p["params"].get("url_template", "")).startswith("http://h:8000/ping")]
+        self.assertEqual(len(ping_templates), 1, "cmd field earns oob.inject only, not a host classproof too")
+
+        body_idor = [p for p in by_oracle["idor.differential"] if "body_other" in p["params"]]
+        self.assertTrue(body_idor, "JSON write with object id and two identities gets a body probe")
+        self.assertEqual(body_idor[0]["params"]["identity_b"], "bob")
+
+        browser = {p["params"]["kind"]: p["params"] for p in by_oracle["browser.identity"]}
+        self.assertEqual(set(browser), {"cors", "csrf"})
+        for params in browser.values():
+            self.assertIn("{next}", params["login_url"])
+            for token in ("{target}", "{nonce}", "{marker}", "{identity}"):
+                self.assertIn(token, params["attack_url"])
+        self.assertIn("{value}", browser["csrf"]["attack_url"])
+
+        auth_xss = [p for p in by_oracle["xss.execute"] if "login_url" in p["params"]]
+        self.assertTrue(auth_xss, "identity-discovered write gets the authenticated XSS variant")
+
     def test_plan_needs_no_read_endpoint_to_propose_an_injection_probe(self):
         from hx.surface import Entry, plan
 
@@ -1786,6 +1838,19 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(main(["scope"]), 0)
                 self.assertEqual(main(["claim", "add", "s", "p"]), 0)
                 self.assertEqual(main(["oracle", "run", "idor.differential"]), 2)  # missing params
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = main(["oracle", "run", "idor.differential", "--validate"])
+                self.assertEqual(code, 2)
+                self.assertIn("missing params", err.getvalue())
+                self.assertIn("--param path_other=", err.getvalue())
+                self.assertIn("{$BASE}", err.getvalue())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = main(["oracle", "run", "idor.differential", "--validate",
+                                 "--param", "base=http://127.0.0.1:9999", "--param", "path_other=/profile/bob"])
+                self.assertEqual(code, 0)
+                self.assertIn("nothing executed", out.getvalue())
             finally:
                 for k, v in saved.items():
                     os.environ.pop(k, None)

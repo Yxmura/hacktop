@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 
 from .exec import run_bash
@@ -35,6 +36,7 @@ def run_agent(
     canary=None,
     timeout: float = 180.0,
     on_step=None,
+    surface=None,
 ) -> dict:
     system = system_prompt(
         scope.engagement,
@@ -53,6 +55,24 @@ def run_agent(
     started = time.time()
     last_progress = 1
     step = 0
+    seen_cmds: set[str] = set()
+
+    def pressure(now_step: int, cmd: str, streak: int) -> str:
+        parts = [f"steps_left={max_steps - now_step}", f"verdictless={streak}"]
+        if surface is not None:
+            try:
+                entries = surface.all()
+                untested = [e for e in entries if not e.tested]
+                parts.append(f"untested={len(untested)}")
+                if untested:
+                    parts.append(f"next={untested[0].method} {untested[0].template}")
+            except Exception:  # noqa: BLE001 - pressure text must never kill the run
+                pass
+        shape = re.sub(r"\s+", " ", re.sub(r"[0-9a-f]{8,}|\d+", "#", cmd.lower())).strip()
+        if shape in seen_cmds:
+            parts.append("REPEAT: same command shape already tried, pivot now")
+        seen_cmds.add(shape)
+        return "[" + " | ".join(parts) + "]"
 
     def progress() -> int:
         results = sum(1 for e in evidence.events() if e["type"] == "oracle.result")
@@ -106,12 +126,13 @@ def run_agent(
                 run_id=evidence.run_id,
                 extra_env=env_extra,
             )
+            streak = 0 if progress() != seen else step - last_progress
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": call.id,
                     "name": "bash",
-                    "content": _as_tool_text(result, step, max_steps),
+                    "content": _as_tool_text(result, step, max_steps, pressure(step, cmd, streak)),
                 }
             )
         now = progress()
@@ -132,12 +153,13 @@ def run_agent(
             "usage": usage, "cost_usd": round(cost, 6), "claims": summary, "final": final}
 
 
-def _as_tool_text(result: dict, step: int = 0, max_steps: int = 0) -> str:
+def _as_tool_text(result: dict, step: int = 0, max_steps: int = 0, pressure: str = "") -> str:
     pace = f"[step {step}/{max_steps}] " if max_steps else ""
+    tail = f" {pressure}" if pressure else ""
     if result.get("denied"):
-        return pace + result["output"]
+        return pace + result["output"] + tail
     head = f"exit={result.get('exit_code')} time={result.get('elapsed_ms')}ms bytes={result.get('bytes')}"
-    return f"{pace}{head}\n{result.get('output', '')}"
+    return f"{pace}{head}{tail}\n{result.get('output', '')}"
 
 
 def claims_table(ledger) -> str:

@@ -94,6 +94,19 @@ def cmd_scope(args) -> int:
     return 0
 
 
+def _param_skeleton(name: str, oracle, params: dict) -> str:
+    parts = [f"hx oracle run {name}"]
+    for key in oracle.requires:
+        value = params.get(key)
+        shown = json.dumps(value) if not isinstance(value, str) else value
+        parts.append(f"--param {key}={shown if value is not None else '{$' + key.upper() + '}'}")
+    for key, value in params.items():
+        if key not in oracle.requires:
+            shown = json.dumps(value) if not isinstance(value, str) else value
+            parts.append(f"--param {key}={shown}")
+    return " ".join(parts) + "   # fill placeholders; optional: " + ", ".join(oracle.optional)
+
+
 def cmd_oracle(args) -> int:
     if args.action == "list":
         print(json.dumps(oracles.catalogue(), indent=2))
@@ -105,6 +118,13 @@ def cmd_oracle(args) -> int:
         print(e, file=sys.stderr)
         return 2
     params = _params(args.param, args.json_file)
+    if getattr(args, "validate", False):
+        missing = [k for k in oracle.requires if not params.get(k)]
+        if missing:
+            print(f"missing params {missing}\n{_param_skeleton(name, oracle, params)}", file=sys.stderr)
+            return 2
+        print("params ok (nothing executed; kind-specific checks still run at collect time)")
+        return 0
     scope = _scope(args)
     evidence = _evidence(args)
     canary = None
@@ -117,7 +137,7 @@ def cmd_oracle(args) -> int:
         print(f"SCOPE DENIED: {e}", file=sys.stderr)
         return 6
     except ValueError as e:
-        print(f"PARAM ERROR: {e}", file=sys.stderr)
+        print(f"PARAM ERROR: {e}\n{_param_skeleton(name, oracle, params)}", file=sys.stderr)
         return 2
     finally:
         if canary:
@@ -351,6 +371,7 @@ def cmd_run(args) -> int:
             cwd=args.cwd,
             canary=canary,
             timeout=args.timeout,
+            surface=_surface(args),
             on_step=(lambda step, resp: print(f"[{step}] {resp.text[:200]!r} calls={len(resp.tool_calls)}", file=sys.stderr)),
         )
     finally:
@@ -469,6 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--canary", action="store_true")
     s.add_argument("--canary-port", type=int, default=0)
     s.add_argument("--timeout", type=float, default=10.0)
+    s.add_argument("--validate", action="store_true", help="check required params and print a skeleton; executes nothing")
     s.add_argument("--stability", type=int, default=3, help="attempts required before believing a refutation")
     s.set_defaults(func=cmd_oracle)
 
@@ -550,7 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--model", help="also run the agent per class (costs tokens)")
     s.add_argument("--provider")
     s.add_argument("--case", action="append", help="restrict to case name(s)")
-    s.add_argument("--max-steps", type=int, default=12)
+    s.add_argument("--max-steps", type=int, default=20)
     s.add_argument("--max-minutes", type=float, default=3.0)
     s.add_argument("--keep", action="store_true", help="keep per-case transcripts (model track)")
     s.add_argument("--json", help="write the scorecard JSON here")

@@ -865,7 +865,7 @@ def model_track(
     model: str,
     provider: str | None = None,
     only: list[str] | None = None,
-    max_steps: int = 12,
+    max_steps: int = 20,
     max_minutes: float = 3.0,
     keep: bool = False,
     progress_json: str | None = None,
@@ -876,6 +876,7 @@ def model_track(
     from .ledger import Ledger
     from .loop import run_agent
     from .provider import build
+    from .surface import Surface
 
     rows: list[dict] = []
     tmp_root = tempfile.mkdtemp(prefix="hx-benchmodel-")
@@ -913,6 +914,7 @@ def model_track(
                     max_minutes=max_minutes,
                     stall_steps=max_steps,  # a bench run is bounded by steps, not by a stall heuristic
                     cwd=root,
+                    surface=Surface(os.path.join(root, ".hx", "surface.jsonl")),
                 )
                 wall = round(time.time() - t0, 1)
                 expected = oracles.get(case.oracle).finding_key(case.resolved(lab.base))
@@ -1025,7 +1027,7 @@ def run(
     model: str | None = None,
     provider: str | None = None,
     only: list[str] | None = None,
-    max_steps: int = 12,
+    max_steps: int = 20,
     max_minutes: float = 3.0,
     keep: bool = False,
     progress_json: str | None = None,

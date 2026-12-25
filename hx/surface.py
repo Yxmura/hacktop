@@ -360,6 +360,80 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
                         "identity_b": second_id or "{$IDENTITY_B}",
                     },
                 })
+            origin = url[: len(url) - len(e.template)]
+            low_fields = [f.lower() for f in fields]
+            low_path = e.template.lower()
+            if "graphql" not in low_path and first_id and second_id and (
+                any(f in ("id", "user_id", "userid", "account_id", "owner", "owner_id", "customer_id")
+                    for f in low_fields)
+                or any(part in low_path for part in
+                       ("/profile", "/account", "/user", "/order", "/document", "/invoice"))
+            ):
+                out.append({
+                    "oracle": "idor.differential",
+                    "why": "JSON body object read: swap body object ids across identities",
+                    "params": {
+                        "base": origin, "path_other": e.template, "path_own": e.template,
+                        "path_missing": e.template, "method": method,
+                        "body_other": "{$OTHER_BODY}", "body_own": "{$OWN_BODY}",
+                        "body_missing": "{$MISSING_BODY}",
+                        "identity_a": first_id, "identity_b": second_id,
+                    },
+                })
+            if "{id}" in e.template and any(h in low_path for h in
+                                             ("redeem", "claim", "coupon", "voucher", "transfer", "reserve", "checkout")):
+                race_path = e.template.replace("{id}", "{race}")
+                if any(e.template.endswith(v) for v in ("/redeem", "/claim", "/use")):
+                    read_path = e.template.rsplit("/", 1)[0].replace("{id}", "{race}")
+                else:
+                    read_path = race_path
+                out.append({
+                    "oracle": "race.limit",
+                    "why": "one-redemption invariant: joint dispatch must not redeem twice",
+                    "params": {
+                        "base": origin, "path": race_path, "read_path": read_path,
+                        "identity_a": first_id or "{$IDENTITY}",
+                    },
+                })
+            if first_id and any(h in low_path or h in " ".join(low_fields) for h in
+                                ("email", "password", "role", "admin", "settings",
+                                 "update", "delete", "transfer", "phone", "address")):
+                out.append({
+                    "oracle": "browser.identity",
+                    "why": "CSRF: a cross-origin authenticated form must not change this state",
+                    "params": {
+                        "kind": "csrf", "base": origin, "path": e.template,
+                        "login_url": "{$LOGIN_URL}?next={next}",
+                        "attack_url": "{$SECOND_ORIGIN}/attack?target={target}&nonce={nonce}"
+                                      "&marker={marker}&identity={identity}&value={value}&field={field}",
+                        "identity_marker": "{$IDENTITY_MARKER}",
+                        "field": fields[0], "value_path": "{$VALUE_PATH}",
+                        "identity_a": first_id,
+                    },
+                })
+            cmd_field = next((f for f in fields if f.lower() in
+                              ("cmd", "command", "exec", "shell", "ping", "host", "ip", "hostname")), None)
+            xml_hint = any(f in ("xml", "body", "data", "input", "file", "upload", "payload")
+                           for f in low_fields) or any(h in low_path for h in
+                                                        ("xml", "parse", "import", "upload", "feed"))
+            if cmd_field:
+                out.append({
+                    "oracle": "oob.inject",
+                    "why": "command-shaped field: injected command must fetch a fresh canary nonce",
+                    "params": {
+                        "kind": "cmd", "url_template": f"{url}?{cmd_field}={{payload}}", "method": method,
+                        "identity_a": first_id or "{$IDENTITY}",
+                    },
+                })
+            elif xml_hint:
+                out.append({
+                    "oracle": "oob.inject",
+                    "why": "XML-shaped input: external entity must fetch a fresh canary nonce",
+                    "params": {
+                        "kind": "xxe", "url_template": url, "body": "{payload}", "method": "POST",
+                        "identity_a": first_id or "{$IDENTITY}",
+                    },
+                })
             if fields and reads:
                 out.append({
                     "oracle": "state.delta",
@@ -374,14 +448,15 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
                     },
                 })
             if fields:
-                out.append({
-                    "oracle": "xss.execute",
-                    "why": "if the write is rendered back, execution is provable; reflection is not",
-                    "params": {"base": f"{e.scheme}://{e.host}{(':' + str(e.port)) if e.port else ''}",
-                               "path": e.template, "method": method, "param": fields[0],
-                               "view_path": urllib.parse.urlsplit(reads[0]).path if reads else "{$VIEW_PATH}",
-                               "identity_a": first_id or "{$IDENTITY}"},
-                })
+                xss_params = {"base": f"{e.scheme}://{e.host}{(':' + str(e.port)) if e.port else ''}",
+                              "path": e.template, "method": method, "param": fields[0],
+                              "view_path": urllib.parse.urlsplit(reads[0]).path if reads else "{$VIEW_PATH}",
+                              "identity_a": first_id or "{$IDENTITY}"}
+                xss_why = "if the write is rendered back, execution is provable; reflection is not"
+                if e.identities:
+                    xss_params.update(login_url="{$LOGIN_URL}", identity_marker="{$IDENTITY_MARKER}")
+                    xss_why = "authenticated write: execution must land in a private logged-in page"
+                out.append({"oracle": "xss.execute", "why": xss_why, "params": xss_params})
             continue
 
         if "{id}" in e.template and first_id:
@@ -391,9 +466,34 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
                 "params": {"base": url[: len(url) - len(e.template)], "path_other": e.template,
                            "path_own": e.template, "identity_a": first_id, "identity_b": second_id or "{$IDENTITY_B}"},
             })
+        if e.identities and any(h in e.template.lower() for h in
+                                ("/api/", "/me", "/account", "/profile", "/config", "/settings")):
+            out.append({
+                "oracle": "browser.identity",
+                "why": "browser CORS: a credentialed cross-origin read of this private route must fail",
+                "params": {
+                    "kind": "cors", "base": url[: len(url) - len(e.template)], "path": e.template,
+                    "login_url": "{$LOGIN_URL}?next={next}",
+                    "attack_url": "{$SECOND_ORIGIN}/attack?target={target}&nonce={nonce}"
+                                  "&marker={marker}&identity={identity}",
+                    "identity_marker": "{$IDENTITY_MARKER}",
+                    "identity_a": first_id,
+                },
+            })
         if fields:
             low = " ".join(fields).lower()
-            if any(h in low for h in URL_HINTS):
+            cmd_field = next((f for f in fields if f.lower() in
+                              ("cmd", "command", "exec", "shell", "ping", "host", "ip", "hostname")), None)
+            if cmd_field:
+                out.append({
+                    "oracle": "oob.inject",
+                    "why": "command-shaped field: injected command must fetch a fresh canary nonce",
+                    "params": {
+                        "kind": "cmd", "url_template": f"{url}?{cmd_field}={{payload}}",
+                        "identity_a": first_id or "{$IDENTITY}",
+                    },
+                })
+            elif any(h in low for h in URL_HINTS):
                 url_field = _hint_field(fields, "ssrf")
                 out.append({
                     "oracle": "ssrf.oob",
@@ -432,12 +532,13 @@ def plan(entries: list["Entry"], identities: list[str] | None = None) -> list[di
                 params["headers_control"] = {"Host": f"{e.host}{':' + str(e.port) if e.port else ''}"}
             if classproof:
                 params["class"] = kind
-            out.append({
-                "oracle": "http.classproof" if classproof else "http.diff",
-                "why": (f"{kind} proof with class-specific acceptance controls" if classproof
-                        else "paired inputs: the pair must isolate the class, not just any two values"),
-                "params": params,
-            })
+            if not cmd_field:  # a command-shaped field already got its oob.inject proposal above
+                out.append({
+                    "oracle": "http.classproof" if classproof else "http.diff",
+                    "why": (f"{kind} proof with class-specific acceptance controls" if classproof
+                            else "paired inputs: the pair must isolate the class, not just any two values"),
+                    "params": params,
+                })
         else:
             if any(part in ("admin", "auth", "login") for part in e.template.split("/")):
                 params = {"url_template": url, "identity_a": first_id or "{$IDENTITY}"}

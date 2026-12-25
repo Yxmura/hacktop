@@ -85,7 +85,7 @@ make check     # free, no API cost
 | Seeded bugs detected | 20/20 |
 | Patched controls correct | 20/20 |
 | False positives | 0 |
-| Tests | 146 passed, 1 POSIX-only skip |
+| Tests | 147 passed, 1 POSIX-only skip |
 
 Model track, 8 newest classes, 12 steps each:
 
