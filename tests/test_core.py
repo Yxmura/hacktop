@@ -1949,7 +1949,8 @@ class AcpTest(unittest.TestCase):
         self.assertEqual(by_id[3]["result"], {"stopReason": "refusal"})
         texts = [m["params"]["update"]["content"]["text"] for m in msgs
                  if m.get("method") == "session/update"]
-        self.assertTrue(any("hx init" in t for t in texts))
+        self.assertTrue(any("hx init" in t and "scope.json" in t for t in texts))
+        self.assertTrue(any("cd " in t for t in texts), "refusal names the exact session directory")
 
     def test_acp_unknown_method_is_jsonrpc_error(self):
         msgs = self._run_acp([

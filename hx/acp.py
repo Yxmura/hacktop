@@ -230,8 +230,8 @@ class AcpServer:
         if not os.path.exists(scope_path):
             self.message(
                 session_id,
-                f"No signed scope at {scope_path}. Run `hx init --target <host:port>` "
-                "in this directory first, then send the prompt again.",
+                f"No signed scope at {scope_path}. Hacktop will not run without one. "
+                f"Run this first, then send the prompt again:\ncd {session['cwd']}\nhx init --target <host:port>",
                 "noscope",
             )
             return {"stopReason": "refusal"}
