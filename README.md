@@ -85,7 +85,7 @@ make check     # free, no API cost
 | Seeded bugs detected | 20/20 |
 | Patched controls correct | 20/20 |
 | False positives | 0 |
-| Tests | 154 passed, 1 POSIX-only skip |
+| Tests | 156 passed, 1 POSIX-only skip |
 
 Model track, 8 newest classes, 20 steps each:
 
@@ -102,7 +102,8 @@ Hacktop speaks ACP over stdio. T3 Code launches it as a local ACP command and st
 
 1. Install in the repo: `pip install -e .`
 2. In the target directory: `python3 -m hx init --target <host:port>` (prompts refuse without a signed scope)
-3. T3 Code: Settings → Providers → Add provider → Local ACP command
+3. Print your exact fields: `python3 -m hx acp --print-t3-config --provider openai --model <model>`
+4. T3 Code: Settings → Providers → Add provider → Local ACP command, copy the printed rows
 
 | Field | Windows | POSIX |
 |---|---|---|
@@ -111,7 +112,7 @@ Hacktop speaks ACP over stdio. T3 Code launches it as a local ACP command and st
 | Optional arguments | `--provider`, `openai`, `--model`, `<model>` | same |
 | Environment rows | `OPENAI_API_KEY`, `OPENAI_BASE_URL` (e.g. DeepInfra) | same |
 
-4. Open a thread in that directory, pick hacktop, send a prompt.
+5. Open a thread in that directory, pick hacktop, send a prompt. Threads resume after restart: history lives in `.hx/acp-history.jsonl` and replays on `session/load`.
 
 T3 launches commands without a shell, so Windows `.cmd` shims will not work. Use the real `python.exe` path.
 

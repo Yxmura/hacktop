@@ -379,8 +379,11 @@ def cmd_canary(args) -> int:
 
 
 def cmd_acp(args) -> int:
-    from .acp import serve
+    from .acp import print_t3_config, serve
 
+    if getattr(args, "print_t3_config", False):
+        print_t3_config(args.provider or "", args.model or "")
+        return 0
     return serve(provider_name=args.provider, model=args.model or "",
                  max_steps=args.max_steps, max_minutes=args.max_minutes)
 
@@ -600,6 +603,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-steps", type=int, default=None,
                    help="per-prompt step cap (default: $HX_MAX_STEPS, hx config, or 100)")
     s.add_argument("--max-minutes", type=float, default=30.0)
+    s.add_argument("--print-t3-config", action="store_true",
+                   help="print the exact T3 Code Local ACP fields and exit")
     s.set_defaults(func=cmd_acp)
 
     s = sub.add_parser("run", help="run the agent")

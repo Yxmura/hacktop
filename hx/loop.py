@@ -38,6 +38,7 @@ def run_agent(
     timeout: float = 180.0,
     on_step=None,
     surface=None,
+    on_tool_result=None,
 ) -> dict:
     system = system_prompt(
         scope.engagement,
@@ -143,6 +144,8 @@ def run_agent(
                 extra_env=env_extra,
             )
             streak = 0 if progress() != seen else step - last_progress
+            if on_tool_result:
+                on_tool_result(step, call, result)
             messages.append(
                 {
                     "role": "tool",

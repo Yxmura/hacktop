@@ -1251,9 +1251,13 @@ class ExecTest(unittest.TestCase):
                     Resp("done: nothing more to prove", [], {"in": 5, "out": 5}),
                 ]
             )
+            seen_results = []
             out = run_agent(
-                "say hello", scope=scope, evidence=ev, ledger=ledger, provider=provider, cwd=tmp, max_steps=4
+                "say hello", scope=scope, evidence=ev, ledger=ledger, provider=provider, cwd=tmp, max_steps=4,
+                on_tool_result=lambda s, c, r: seen_results.append((s, c.id, r.get("output", ""))),
             )
+            self.assertEqual(len(seen_results), 1)
+            self.assertIn("hello-from-loop", seen_results[0][2])
             self.assertEqual(out["stop"], "model_done")
             self.assertEqual(out["usage"]["in"], 15)
             types = [e["type"] for e in ev.events()]
@@ -1844,10 +1848,10 @@ class EgressProxyTest(unittest.TestCase):
 class AcpTest(unittest.TestCase):
     """ACP over stdio: initialize, session/new, session/prompt, cancel."""
 
-    def _run_acp(self, lines, script, with_scope=True):
+    def _run_acp(self, lines, script, with_scope=True, tmp=None):
         from hx.acp import AcpServer
 
-        tmp = tempfile.mkdtemp()
+        tmp = tmp or tempfile.mkdtemp()
         if with_scope:
             root = os.path.join(tmp, ".hx")
             make_scope(root, 9999)
@@ -1886,6 +1890,8 @@ class AcpTest(unittest.TestCase):
         self.assertEqual(tool_calls[0]["title"], "echo hello-acp")
         self.assertTrue(any(u["sessionUpdate"] == "tool_call_update" and u["status"] == "completed"
                             for u in updates))
+        completed = next(u for u in updates if u["sessionUpdate"] == "tool_call_update")
+        self.assertIn("hello-acp", completed["content"][0]["content"]["text"])
 
     def test_acp_cancel_returns_cancelled_stop_reason(self):
         script = [Resp("x", [ToolCall("c1", "bash", {"cmd": "echo hi"})], {"in": 1, "out": 1}),
@@ -1897,6 +1903,42 @@ class AcpTest(unittest.TestCase):
         ], script)
         by_id = {m.get("id"): m for m in msgs if "id" in m}
         self.assertEqual(by_id[3]["result"], {"stopReason": "cancelled"})
+
+    def test_acp_session_load_replays_history(self):
+        script1 = [Resp("checking", [ToolCall("c1", "bash", {"cmd": "echo hello-acp"})], {"in": 1, "out": 1}),
+                   Resp("done", [], {"in": 1, "out": 1})]
+        with tempfile.TemporaryDirectory() as tmp:
+            self._run_acp(self._handshake() + [
+                {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                 "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "first task"}]}},
+            ], script1, tmp=tmp)
+            msgs = self._run_acp([
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}},
+                {"jsonrpc": "2.0", "id": 2, "method": "session/load",
+                 "params": {"sessionId": "hx-1", "cwd": "{CWD}", "mcpServers": []}},
+                {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                 "params": {"sessionId": "hx-1", "prompt": [{"type": "text", "text": "second task"}]}},
+            ], [Resp("again", [], {"in": 1, "out": 1})], tmp=tmp)
+        by_id = {m.get("id"): m for m in msgs if "id" in m}
+        self.assertEqual(by_id[2]["result"], {})
+        self.assertEqual(by_id[3]["result"], {"stopReason": "end_turn"})
+        updates = [m["params"]["update"] for m in msgs if m.get("method") == "session/update"]
+        replayed = [u for u in updates if u["sessionUpdate"] in ("user_message_chunk", "agent_message_chunk")
+                    and "replay" in str(u.get("messageId", ""))]
+        self.assertTrue(any(u["sessionUpdate"] == "user_message_chunk" and u["content"]["text"] == "first task"
+                            for u in replayed))
+        self.assertTrue(any("checking" in u["content"]["text"] for u in replayed))
+
+    def test_acp_print_t3_config_lists_command_rows(self):
+        from hx.acp import print_t3_config
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            print_t3_config("openai", "some-model")
+        text = out.getvalue()
+        self.assertIn("Command:", text)
+        self.assertIn("acp", text)
+        self.assertIn("some-model", text)
 
     def test_acp_prompt_without_scope_refuses_with_instructions(self):
         msgs = self._run_acp(self._handshake() + [
@@ -1911,7 +1953,7 @@ class AcpTest(unittest.TestCase):
 
     def test_acp_unknown_method_is_jsonrpc_error(self):
         msgs = self._run_acp([
-            {"jsonrpc": "2.0", "id": 9, "method": "session/load", "params": {}},
+            {"jsonrpc": "2.0", "id": 9, "method": "session/list", "params": {}},
         ], [])
         self.assertEqual(msgs[0]["error"]["code"], -32601)
 

@@ -6,9 +6,10 @@ normal hacktop loop in that directory: scope lives at <cwd>/.hx/scope.json
 (create it first with `hx init`), evidence and ledger persist between prompts,
 and per-turn text/tool activity streams back as session/update notifications.
 
-Only the baseline methods are implemented: initialize, authenticate (no-op),
-session/new, session/prompt, session/cancel. Load/resume/list are not
-advertised. MCP servers sent by the client are accepted and ignored.
+Implemented: initialize, authenticate (no-op), session/new, session/load
+(history persisted in <cwd>/.hx/acp-history.jsonl and replayed),
+session/prompt, session/cancel. MCP servers sent by the client are accepted
+and ignored.
 """
 
 from __future__ import annotations
@@ -120,6 +121,7 @@ class AcpServer:
             "initialize": self._initialize,
             "authenticate": lambda p: {},
             "session/new": self._session_new,
+            "session/load": self._session_load,
             "session/prompt": self._session_prompt,
         }.get(method)
         if handler is None:
@@ -143,7 +145,7 @@ class AcpServer:
         return {
             "protocolVersion": version if version == 1 else 1,
             "agentCapabilities": {
-                "loadSession": False,
+                "loadSession": True,
                 "promptCapabilities": {"image": False, "audio": False, "embeddedContext": False},
                 "mcpCapabilities": {"http": False, "sse": False},
             },
@@ -160,6 +162,44 @@ class AcpServer:
         self.sessions[session_id] = {"cwd": cwd, "root": os.path.join(cwd, ".hx")}
         self.cancel_event(session_id)
         return {"sessionId": session_id}
+
+    @staticmethod
+    def _history_path(root: str) -> str:
+        return os.path.join(root, "acp-history.jsonl")
+
+    def _record(self, root: str, session_id: str, role: str, text: str) -> None:
+        if not text:
+            return
+        try:
+            os.makedirs(root, exist_ok=True)
+            with open(self._history_path(root), "a") as f:
+                f.write(json.dumps({"session_id": session_id, "role": role, "text": text}) + "\n")
+        except OSError:
+            pass
+
+    def _history(self, root: str, session_id: str) -> list[dict]:
+        try:
+            with open(self._history_path(root)) as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+        except (OSError, ValueError):
+            return []
+        return [r for r in rows if r.get("session_id") == session_id and r.get("text")]
+
+    def _session_load(self, params: dict) -> dict:
+        session_id = params.get("sessionId") or ""
+        cwd = params.get("cwd") or os.getcwd()
+        if not os.path.isabs(cwd):
+            cwd = os.path.abspath(cwd)
+        root = os.path.join(cwd, ".hx")
+        self.sessions[session_id] = {"cwd": cwd, "root": root}
+        self.cancel_event(session_id)
+        for i, row in enumerate(self._history(root, session_id)):
+            kind = "user_message_chunk" if row.get("role") == "user" else "agent_message_chunk"
+            self.notify_update(session_id, {
+                "sessionUpdate": kind, "messageId": f"{session_id}-replay-{i}",
+                "content": {"type": "text", "text": row["text"]},
+            })
+        return {}
 
     def _prompt_text(self, params: dict) -> str:
         parts = []
@@ -202,20 +242,31 @@ class AcpServer:
             return {"stopReason": "refusal"}
 
         cancel = self.cancel_event(session_id)
-        seen_calls: list[str] = []
+        agent_texts: list[str] = []
+        self._record(root, session_id, "user", text)
 
         def on_step(step, resp) -> None:
             if cancel.is_set():
                 raise _Cancelled()
             if resp.text:
+                agent_texts.append(resp.text)
                 self.message(session_id, resp.text, f"s{step}")
             for call in resp.tool_calls:
-                seen_calls.append(call.id)
                 self.notify_update(session_id, {
                     "sessionUpdate": "tool_call", "toolCallId": call.id,
                     "title": str(call.input.get("cmd") or call.name)[:120],
                     "kind": "execute", "status": "pending", "rawInput": call.input,
                 })
+
+        def on_tool_result(step, call, result) -> None:
+            if cancel.is_set():
+                raise _Cancelled()
+            output = str(result.get("output") or "")[:2000]
+            self.notify_update(session_id, {
+                "sessionUpdate": "tool_call_update", "toolCallId": call.id, "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": output}}],
+                "rawOutput": {"exit_code": result.get("exit_code"), "denied": bool(result.get("denied"))},
+            })
 
         cap = self.max_steps or configured_steps(root) or _env_steps() or 100
         scope = Scope.load(scope_path)
@@ -230,21 +281,19 @@ class AcpServer:
                 max_minutes=self.max_minutes,
                 cwd=session["cwd"],
                 on_step=on_step,
+                on_tool_result=on_tool_result,
                 surface=Surface(os.path.join(root, "surface.jsonl")),
             )
         except _Cancelled:
             cancel.clear()
             return {"stopReason": "cancelled"}
-        for call_id in seen_calls:
-            self.notify_update(session_id, {
-                "sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed",
-            })
         claims = result.get("claims") or {}
         summary = (
             f"run {result.get('run')}: stop={result.get('stop')} steps={result.get('steps')} "
             f"claims={claims}"
         )
         self.message(session_id, summary, "summary")
+        self._record(root, session_id, "agent", "\n\n".join(agent_texts + [summary]).strip())
         cancel.clear()
         if result.get("stop") == "max_steps":
             return {"stopReason": "max_turn_requests"}
@@ -257,6 +306,28 @@ def _env_steps() -> int | None:
     except ValueError:
         return 0 or None
     return value or None
+
+
+def print_t3_config(provider: str = "", model: str = "") -> None:
+    """Print the exact T3 Code Local ACP fields to copy, one argument per row."""
+    import shutil
+    import sys
+
+    if os.name == "nt":
+        command, args = sys.executable, ["-m", "hx", "acp"]
+    else:
+        command, args = shutil.which("hx") or "hx", ["acp"]
+    if provider:
+        args += ["--provider", provider]
+    if model:
+        args += ["--model", model]
+    print("T3 Code > Settings > Providers > Add provider > Local ACP command\n")
+    print("Command:")
+    print(f"  {command}\n")
+    print("Arguments (one row each):")
+    for i, arg in enumerate(args, 1):
+        print(f"  {i}. {arg}")
+    print("\nEnvironment rows: OPENAI_API_KEY, OPENAI_BASE_URL (if your provider needs them)")
 
 
 def serve(provider_name: str | None = None, model: str = "", max_steps: int | None = None,
