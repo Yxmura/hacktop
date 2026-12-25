@@ -107,5 +107,6 @@ python3 -m hx run -p "Map http://127.0.0.1:8080 and prove what you can" --max-st
 - Runtime dependencies: none
 - Optional: `mitmproxy` for HTTPS bodies
 - Full bench: POSIX shell + Chrome, Chromium, or Edge
+- Steps: 100 by default for `hx run`, 20 for bench measurement. Override with `--max-steps N` or `HX_MAX_STEPS=N`
 
 Long version: [docs/bench.md](docs/bench.md)

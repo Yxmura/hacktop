@@ -26,6 +26,16 @@ def _root(args) -> str:
     return getattr(args, "root", None) or os.environ.get("HX_ROOT") or ".hx"
 
 
+def _max_steps(args, default: int) -> int:
+    """Step cap resolution: --max-steps flag, then $HX_MAX_STEPS, then the command default."""
+    if getattr(args, "max_steps", None):
+        return args.max_steps
+    try:
+        return int(os.environ.get("HX_MAX_STEPS") or default)
+    except ValueError:
+        return default
+
+
 def _scope(args) -> Scope:
     return Scope.load(os.path.join(_root(args), "scope.json"))
 
@@ -363,7 +373,7 @@ def cmd_run(args) -> int:
             provider=provider,
             model=args.model or "",
             pack=args.pack,
-            max_steps=args.max_steps,
+            max_steps=_max_steps(args, 100),
             max_usd=args.max_usd,
             max_minutes=args.max_minutes,
             stall_steps=args.stall_steps,
@@ -415,7 +425,7 @@ def cmd_bench(args) -> int:
             model=args.model,
             provider=args.provider,
             only=args.case,
-            max_steps=args.max_steps,
+            max_steps=_max_steps(args, 20),
             max_minutes=args.max_minutes,
             keep=args.keep,
             progress_json=args.json,
@@ -541,7 +551,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("run", help="run the agent")
     s.add_argument("-p", "--prompt", required=True)
     s.add_argument("--pack", default="offense", choices=["offense", "defense"])
-    s.add_argument("--max-steps", type=int, default=60)
+    s.add_argument("--max-steps", type=int, default=None,
+                   help="step cap (default: $HX_MAX_STEPS or 100)")
     s.add_argument("--max-minutes", type=float, default=30.0)
     s.add_argument("--stall-steps", type=int, default=10)
     s.add_argument("--max-usd", type=float, default=None)
@@ -572,7 +583,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--model", help="also run the agent per class (costs tokens)")
     s.add_argument("--provider")
     s.add_argument("--case", action="append", help="restrict to case name(s)")
-    s.add_argument("--max-steps", type=int, default=20)
+    s.add_argument("--max-steps", type=int, default=None,
+                   help="model-track step cap (default: $HX_MAX_STEPS or 20)")
     s.add_argument("--max-minutes", type=float, default=3.0)
     s.add_argument("--keep", action="store_true", help="keep per-case transcripts (model track)")
     s.add_argument("--json", help="write the scorecard JSON here")

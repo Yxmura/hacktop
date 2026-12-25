@@ -15,7 +15,7 @@ bench:
 # Grades the agent. Costs tokens; needs MISTRAL_API_KEY (or another provider).
 bench-model:
 	$(PY) -m hx bench --model $${HX_BENCH_MODEL:-deepseek-v4-1-flash-1017} \
-		--provider $${HX_BENCH_PROVIDER:-mistral} --max-steps 20 \
+		--provider $${HX_BENCH_PROVIDER:-mistral} --max-steps $${HX_MAX_STEPS:-20} \
 		--json docs/runs/bench/scorecard-model.json --markdown docs/runs/bench/scorecard-model.md
 
 # The three-bug demo the docs quote: vulnerable build, one real run.

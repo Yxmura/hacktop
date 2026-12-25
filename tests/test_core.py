@@ -1825,6 +1825,27 @@ class EgressProxyTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
+    def test_max_steps_is_configurable(self):
+        from hx.cli import _max_steps, build_parser
+
+        saved = os.environ.pop("HX_MAX_STEPS", None)
+        try:
+            parser = build_parser()
+            run_args = parser.parse_args(["run", "-p", "x"])
+            self.assertEqual(_max_steps(run_args, 100), 100)
+            bench_args = parser.parse_args(["bench"])
+            self.assertEqual(_max_steps(bench_args, 20), 20)
+            os.environ["HX_MAX_STEPS"] = "42"
+            self.assertEqual(_max_steps(run_args, 100), 42)
+            explicit = parser.parse_args(["run", "-p", "x", "--max-steps", "7"])
+            self.assertEqual(_max_steps(explicit, 100), 7, "flag beats env")
+            os.environ["HX_MAX_STEPS"] = "not-a-number"
+            self.assertEqual(_max_steps(run_args, 100), 100, "bad env falls back to default")
+        finally:
+            os.environ.pop("HX_MAX_STEPS", None)
+            if saved is not None:
+                os.environ["HX_MAX_STEPS"] = saved
+
     def test_cli_surface(self):
         from hx.cli import main
 

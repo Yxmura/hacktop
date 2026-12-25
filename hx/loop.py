@@ -27,7 +27,7 @@ def run_agent(
     provider,
     model: str = "",
     pack: str = "offense",
-    max_steps: int = 60,
+    max_steps: int = 100,
     max_usd: float | None = None,
     max_minutes: float | None = 30.0,
     stall_steps: int = 10,
