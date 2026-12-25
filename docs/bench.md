@@ -229,11 +229,14 @@ Measured on the classes the sweep missed, 16 steps: `xss` went from miss to **pr
 pattern worth keeping: when the model fails, check what the harness handed it before concluding
 anything about the model.
 
-The latest authorized replacement run (DeepInfra `deepseek-ai/DeepSeek-V4.1-Flash-1214`, 12 steps
-per class, 8 newest classes after the Windows shell fix) proved **2/8** — `bodyidor` and `authxss` —
-with 0 fabricated and 0 unreproducible claims, 675,542 input / 60,933 output tokens in 611.0s.
-All eight reached the step cap; this measures conversion headroom, not oracle soundness (the free
-oracle bench above is 40/40), and it claims nothing beyond those eight classes.
+The latest authorized replacement run (DeepInfra `deepseek-ai/DeepSeek-V4.1-Flash-1214`, 20 steps
+per class, 8 newest classes after the planner and loop-pressure changes; completed in two batches
+at identical settings after a shell timeout) proved **2/8** — `graphql` and `cmdinject` — with
+0 fabricated and 0 unreproducible claims, 1,582,283 input / 79,188 output tokens. The earlier
+12-step baseline also proved 2/8 (`bodyidor`, `authxss`), so the headline did not move; which
+classes convert rotated. Single-run variance is high. This measures conversion headroom, not
+oracle soundness (the free oracle bench above is 40/40), and it claims nothing beyond those
+eight classes.
 
 The honest summary: **the oracle set is no longer the ceiling** — anything my model of "touch the
 target, then decide" can express is provable, and `state.delta` covers a wide family of non-textbook

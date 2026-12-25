@@ -87,11 +87,11 @@ make check     # free, no API cost
 | False positives | 0 |
 | Tests | 147 passed, 1 POSIX-only skip |
 
-Model track, 8 newest classes, 12 steps each:
+Model track, 8 newest classes, 20 steps each:
 
 | Result | Count |
 |---|---|
-| Proved | 2 (`bodyidor`, `authxss`) |
+| Proved | 2 (`graphql`, `cmdinject`) |
 | Missed | 6 |
 | Fabricated | 0 |
 | Unreproducible | 0 |
