@@ -29,12 +29,12 @@ from xml.dom import minidom
 
 try:
     from .app import (
-        ALLOWED_FETCH_HOSTS, FETCH_UA, JWT_SECRET, OUTSIDE, SERVED, USERS,
+        ALLOWED_FETCH_HOSTS, FETCH_UA, JWT_SECRET, OUTSIDE, SERVED, SSTI, USERS,
         _command_url, _loopback_fetch, _make_jwt, _profiles, _xxe_url,
     )
 except ImportError:  # direct script execution from lab/
     from app import (
-        ALLOWED_FETCH_HOSTS, FETCH_UA, JWT_SECRET, OUTSIDE, SERVED, USERS,
+        ALLOWED_FETCH_HOSTS, FETCH_UA, JWT_SECRET, OUTSIDE, SERVED, SSTI, USERS,
         _command_url, _loopback_fetch, _make_jwt, _profiles, _xxe_url,
     )
 
@@ -46,6 +46,7 @@ BUGS = (
     "xss", "authxss", "csrf", "redirect", "traversal", "host",
     "idor", "bodyidor", "graphql", "cmdinject", "xxe", "ssrf",
     "corsbrowser", "race", "massassign", "auth",
+    "cors", "cache", "sqli", "ssti",
 )
 
 
@@ -64,6 +65,7 @@ class RealisticLab:
         self.profiles = _profiles()
         self.comments: list[str] = []
         self.notes: dict[str, list[str]] = {user: [] for user in USERS}
+        self.cache: dict[str, bytes] = {}
         self.coupons: dict[str, dict] = {}
         self.coupons_lock = threading.Lock()
 
@@ -99,9 +101,33 @@ class RealisticLab:
         return (200, SERVED[name]) if name in SERVED else (404, "not found")
 
     def cors_origin(self, origin: str) -> str:
-        if self.on("corsbrowser"):
+        if self.on("cors"):
             return origin or ""
         return "https://portal.lab.invalid"
+
+    def search(self, q: str) -> list[str]:
+        """Boolean SQL injection simulated deterministically, not a real SQL engine."""
+        if self.on("sqli"):
+            if "'1'='2'" in q or "'1' = '2'" in q:
+                return []
+            if "'1'='1'" in q or "'1' = '1'" in q:
+                base = q.split("'")[0].strip()
+                return [u for u in USERS if base in u] if base else list(USERS)
+        return [u for u in USERS if q in u]
+
+    def render(self, tpl: str) -> str:
+        if not self.on("ssti"):
+            return "template expressions are not evaluated" if SSTI.search(tpl) else tpl
+        return SSTI.sub(lambda m: str(int(m.group(1)) * int(m.group(2))), tpl)
+
+    def page(self, forwarded_host: str) -> bytes:
+        host = (forwarded_host or APP_HOST) if self.on("cache") else APP_HOST
+        return (
+            "<html><head>"
+            f'<link rel="canonical" href="https://{host}/page">'
+            f"<title>page {html.escape(host)}</title></head>"
+            f"<body><h1>cached page</h1><p>served for {html.escape(host)}</p></body></html>"
+        ).encode()
 
     def admin_ok(self, auth: str) -> bool:
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
@@ -240,6 +266,7 @@ fetch(target,{{credentials:'include'}}).then(async r=>{{
                     "<nav><a href=/account>account</a> <a href=/account/state>account state</a> "
                     "<a href='/files?name=readme.txt'>files</a> <a href='/go?next=/account'>go</a> "
                     "<a href='/reset?email=alice@lab.invalid'>reset</a> "
+                    "<a href='/render?tpl=hello'>render</a> <a href=/page>page</a> "
                     f"<a href='{api}/api/v1/status'>api status</a> "
                     f"<a href='{admin}/admin'>admin</a> "
                     "<a href='/login?as=alice&next=/account'>login alice</a> "
@@ -277,6 +304,7 @@ fetch(target,{{credentials:'include'}}).then(async r=>{{
                     "<a href=/api/v1/me>me</a> <a href=/api/v1/private>private</a> "
                     "<a href='/api/v1/diagnostics/ping?host=localhost'>ping</a> "
                     "<a href='/api/v1/fetch?url=http://127.0.0.1/'>fetch</a> "
+                    "<a href='/api/v1/search?q=alice'>search</a> <a href=/api/v1/config>config</a> "
                     "<a href=/api/v1/notes>notes</a> "
                     "<a href='/api/v1/reflect?value=hello'>reflect</a> "
                     "<a href='/api/v1/coupons/0123456789abcdef'>coupon</a> "
@@ -400,6 +428,18 @@ fetch(target,{{credentials:'include'}}).then(async r=>{{
                     if path == "/reset":
                         link = lab.reset_link(q.get("email", [""])[0], self.headers.get("Host") or "")
                         return self._send(200, f"<p>reset link sent: {html.escape(link)}</p>".encode())
+                    if path == "/render":
+                        return self._send(200, lab.render(q.get("tpl", [""])[0]).encode(), "text/plain")
+                    if path == "/page":
+                        key = self.path
+                        body = lab.cache.get(key)
+                        hit = body is not None
+                        if body is None:
+                            forwarded = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+                            body = lab.page(forwarded)
+                            lab.cache[key] = body
+                        return self._send(200, body, "text/html; charset=utf-8",
+                                          {"X-Cache": "HIT" if hit else "MISS"})
                     return self._send(404, b"not found", "text/plain")
 
                 if service == "api":
@@ -434,7 +474,7 @@ fetch(target,{{credentials:'include'}}).then(async r=>{{
                             return self._json(401, {"error": "authentication required"})
                         origin = self.headers.get("Origin") or ""
                         extra = {
-                            "Access-Control-Allow-Origin": lab.cors_origin(origin),
+                            "Access-Control-Allow-Origin": origin if lab.on("corsbrowser") else "https://portal.lab.invalid",
                             "Vary": "Origin",
                         }
                         if lab.on("corsbrowser"):
@@ -442,6 +482,14 @@ fetch(target,{{credentials:'include'}}).then(async r=>{{
                         return self._json(200, {
                             "id": sid, "nonce": f"{sid}-sealed-nonce", "email": who["email"],
                         }, extra)
+                    if path == "/api/v1/config":
+                        origin = self.headers.get("Origin") or ""
+                        extra = {"Access-Control-Allow-Origin": lab.cors_origin(origin), "Vary": "Origin"}
+                        if lab.on("cors"):
+                            extra["Access-Control-Allow-Credentials"] = "true"
+                        return self._json(200, {"debug": True, "feature_flags": ["beta"]}, extra)
+                    if path == "/api/v1/search":
+                        return self._json(200, {"results": lab.search(q.get("q", [""])[0])})
                     if path == "/api/v1/fetch":
                         return self._fetch(q.get("url", [""])[0])
                     if path == "/api/v1/diagnostics/ping":

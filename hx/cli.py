@@ -20,6 +20,7 @@ from .mitm import MitmProxy, available as mitm_available
 from .provider import build
 from .scope import Scope, ScopeError, default_scope_doc
 from .surface import Surface
+from .util import alg_none_jwt
 
 EXIT = {"proven": 0, "refuted": 3, "unprovable": 4, "inconclusive": 5}
 
@@ -152,17 +153,94 @@ def cmd_scope(args) -> int:
     return 0
 
 
+CLASSPROOF_REQUIRED = {
+    "sqli": ("value", "benign", "baseline", "marker"),
+    "traversal": ("value", "benign", "baseline", "marker"),
+    "ssti": ("value", "benign", "expect", "benign_expect"),
+    "redirect": ("value", "benign", "baseline"),
+    "cors": ("marker", "headers_test", "headers_control"),
+    "host": ("marker", "headers_test", "headers_control"),
+    "cache": ("marker", "headers_test"),
+    "jwt": ("marker", "headers_test", "headers_control"),
+}
+CLASSPROOF_DEFAULTS = {
+    "sqli": {
+        "value": "{$TRUE_PREDICATE}", "benign": "{$FALSE_PREDICATE}",
+        "baseline": "{$ABSENT_ROW_PREDICATE}", "marker": "{$MARKER}",
+    },
+    "traversal": {
+        "value": "../{$SECRET_FILE}", "benign": "../{$MISSING_FILE}",
+        "baseline": "{$PUBLIC_FILE}", "marker": "{$MARKER}",
+    },
+    "ssti": {
+        "value": "%7B%7B7*7%7D%7D", "benign": "%7B%7B7*8%7D%7D",
+        "expect": "49", "benign_expect": "56",
+    },
+    "redirect": {"value": "https://hx.invalid/a", "benign": "/", "baseline": "https://hx.invalid/b"},
+    "cors": {
+        "marker": "{$MARKER}",
+        "headers_test": {"Origin": "https://hx.invalid"},
+        "headers_control": {"Origin": "https://other.invalid"},
+    },
+    "host": {
+        "marker": "{$MARKER}",
+        "headers_test": {"Host": "hx.invalid"},
+        "headers_control": {"Host": "{$CONTROL_HOST}"},
+    },
+    "cache": {
+        "marker": "hx.invalid",
+        "headers_test": {"X-Forwarded-Host": "hx.invalid"},
+        "headers_control": {},
+    },
+    "jwt": {
+        "marker": "{$MARKER}", "expect_alg": "none",
+        "headers_test": {"Authorization": "Bearer " + alg_none_jwt()},
+        "headers_control": {"Authorization": "Bearer not-a-token"},
+    },
+}
+
+
 def _param_skeleton(name: str, oracle, params: dict) -> str:
     parts = [f"hx oracle run {name}"]
-    for key in oracle.requires:
-        value = params.get(key)
+    required = list(oracle.requires)
+    defaults = {}
+    if name == "http.classproof":
+        cls = str(params.get("class") or "").lower()
+        for key in CLASSPROOF_REQUIRED.get(cls, ()):
+            if key not in required:
+                required.append(key)
+        defaults = CLASSPROOF_DEFAULTS.get(cls, {})
+
+    def render(key: str, value) -> str:
         shown = json.dumps(value) if not isinstance(value, str) else value
-        parts.append(f"--param {key}={shown if value is not None else '{$' + key.upper() + '}'}")
+        return f"--param {key}={shown}"
+
+    for key in required:
+        if key in params:
+            parts.append(render(key, params[key]))
+        elif key in defaults:
+            parts.append(render(key, defaults[key]))
+        else:
+            placeholder = "{$" + key.upper() + "}"
+            parts.append(f"--param {key}={placeholder}")
     for key, value in params.items():
-        if key not in oracle.requires:
-            shown = json.dumps(value) if not isinstance(value, str) else value
-            parts.append(f"--param {key}={shown}")
-    return " ".join(parts) + "   # fill placeholders; optional: " + ", ".join(oracle.optional)
+        if key not in required:
+            parts.append(render(key, value))
+    out = " ".join(parts) + "   # fill placeholders; optional: " + ", ".join(oracle.optional)
+    if name == "http.classproof":
+        if not params.get("class"):
+            out += "\n# class params: " + "; ".join(
+                f"{cls} needs {','.join(keys)}" for cls, keys in CLASSPROOF_REQUIRED.items()
+            )
+        elif any("{$" in str(params.get(key, defaults.get(key, "")))
+                 for key in CLASSPROOF_REQUIRED.get(str(params.get("class")).lower(), ())):
+            out += "\n# defaults above are examples; fill every {$...} placeholder and run"
+        if str(params.get("class") or "").lower() == "sqli":
+            out += (
+                "\n# example predicates: value=\"<row>' AND '1'='1'\" benign=\"<row>' AND '1'='2'\" "
+                "baseline=\"<absent>' AND '1'='1'\" marker=<row>"
+            )
+    return out
 
 
 def cmd_config(args) -> int:

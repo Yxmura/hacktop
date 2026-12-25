@@ -17,8 +17,12 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -290,6 +294,39 @@ def _diff_sig(res: dict) -> tuple:
     return (res["status"], res["body_sha"], hdrs)
 
 
+def _as_headers(value) -> dict:
+    """Accept a JSON object, 'Name: value', or a bare cookie string for header params."""
+    if isinstance(value, dict):
+        return value
+    if not value:
+        return {}
+    text = str(value).strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    name, sep, val = text.partition(":")
+    if sep and name.strip() and " " not in name.strip() and not name.strip().startswith(("http", "https")):
+        return {name.strip(): val.strip()}
+    if "=" in text:
+        return {"Cookie": text}
+    return {}
+
+
+def _url_value(value) -> str:
+    """Encode raw SQLi/SSTI payloads; leave pre-encoded values and URLs alone."""
+    text = str(value)
+    if "%" in text:
+        return text
+    if any(ch in text for ch in " \"'<>{}"):
+        return urllib.parse.quote(text, safe="")
+    return text
+
+
 class HttpDiff(Oracle):
     name = "http.diff"
     grade = "B"
@@ -310,11 +347,13 @@ class HttpDiff(Oracle):
 
     def collect(self, ctx: Ctx, p: dict) -> dict:
         nonce = p.get("nonce") or rand_hex(6)
-        url = p["url_template"].replace("{nonce}", nonce).replace("{value}", str(p.get("value", nonce)))
-        benign_url = p["url_template"].replace("{nonce}", nonce).replace("{value}", str(p.get("benign", "hx-benign-" + nonce)))
+        url = p["url_template"].replace("{nonce}", nonce).replace("{value}", _url_value(p.get("value", nonce)))
+        benign_url = p["url_template"].replace("{nonce}", nonce).replace(
+            "{value}", _url_value(p.get("benign", "hx-benign-" + nonce))
+        )
         baseline_value = p.get("baseline")
         baseline_url = p["url_template"].replace("{nonce}", nonce).replace(
-            "{value}", str(baseline_value if baseline_value is not None else nonce)
+            "{value}", _url_value(baseline_value if baseline_value is not None else nonce)
         )
         repeats = int(p.get("repeats", 3))
         if repeats < 1:
@@ -322,8 +361,8 @@ class HttpDiff(Oracle):
         ident = ctx.resolve_identity(p, "a") or {}
         # Header-varying classes (CORS, host header, cache poisoning) need the probe to differ by
         # header rather than by URL value; without this they are unprovable and look clean.
-        t_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in (p.get("headers_test") or {}).items()}}
-        c_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in (p.get("headers_control") or {}).items()}}
+        t_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in _as_headers(p.get("headers_test")).items()}}
+        c_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in _as_headers(p.get("headers_control")).items()}}
         # Redirect-target classes must not be followed: the Location header is the evidence, and
         # chasing it turns a provable finding into a transport failure.
         follow = bool(p.get("follow", True))
@@ -399,10 +438,14 @@ def _link_with_host(body: str, host: str, marker: str) -> bool:
 def _sql_predicate_shape(payload: str) -> bool:
     if not re.search(r"\b(?:AND|OR)\b", payload, re.I):
         return False
+    quoted_predicate = re.search(
+        r"(['\"])(?:\\.|(?!\1).)*\1\s*(?:<=|>=|!=|<>|=|<|>)\s*(['\"])(?:\\.|(?!\2).)*\2",
+        payload, re.S,
+    )
     return bool(
-        re.search(r"['\"]", payload)
-        or re.search(r"\b\d+\s*(?:<=|>=|!=|=|<|>)\s*\d+\b", payload)
-        or re.search(r"\b(?:AND|OR)\s+\d+\b", payload, re.I)
+        quoted_predicate
+        or re.search(r"\b\d+\s*(?:<=|>=|!=|<>|=|<|>)\s*\d+\b", payload)
+        or re.search(r"\b(?:AND|OR)\s+(?:\d+|true|false)\b", payload, re.I)
     )
 
 
@@ -457,13 +500,15 @@ class ClassProof(HttpDiff):
     def _collect_cache(self, ctx: Ctx, p: dict) -> dict:
         """Clean control on a fresh URL, attacker prime, then a victim read of the same URL."""
         nonce = p.get("nonce") or rand_hex(6)
-        url = p["url_template"].replace("{nonce}", nonce).replace("{value}", str(p.get("value", nonce)))
+        url = p["url_template"].replace("{nonce}", nonce).replace("{value}", _url_value(p.get("value", nonce)))
+        if "hx_prime=" not in url:
+            url += ("&" if "?" in url else "?") + f"hx_prime={nonce}"
         clean_url = str(
             p.get("control_url") or f"{url}{'&' if '?' in url else '?'}hx_clean={nonce}"
-        ).replace("{nonce}", nonce).replace("{value}", str(p.get("value", nonce)))
+        ).replace("{nonce}", nonce).replace("{value}", _url_value(p.get("value", nonce)))
         ident = ctx.resolve_identity(p, "a") or {}
-        t_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in (p.get("headers_test") or {}).items()}}
-        c_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in (p.get("headers_control") or {}).items()}}
+        t_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in _as_headers(p.get("headers_test")).items()}}
+        c_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in _as_headers(p.get("headers_control")).items()}}
         method = p.get("method", "GET")
         follow = bool(p.get("follow", True))
         repeats = int(p.get("repeats", 3))
@@ -490,8 +535,8 @@ class ClassProof(HttpDiff):
         if repeats < 1:
             raise ValueError("repeats must be at least 1")
         ident = ctx.resolve_identity(p, "a") or {}
-        t_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in (p.get("headers_test") or {}).items()}}
-        c_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in (p.get("headers_control") or {}).items()}}
+        t_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in _as_headers(p.get("headers_test")).items()}}
+        c_hdrs = {**ident, **{k: str(v).replace("{nonce}", nonce) for k, v in _as_headers(p.get("headers_control")).items()}}
         method = p.get("method", "GET")
         follow = False  # a login redirect is a refusal, not a successful protected response
         test = [ctx.fetch(url, method, t_hdrs, p.get("body"), follow=follow) for _ in range(repeats)]
@@ -537,7 +582,14 @@ class ClassProof(HttpDiff):
         values = ev["values"]
         payloads = [urllib.parse.unquote(str(values[k])) for k in ("value", "benign", "baseline")]
         if not all(_sql_predicate_shape(payload) for payload in payloads):
-            return Verdict("unprovable", "C", "sqli proof needs true, false and absent-row boolean predicate payloads", ev)
+            return Verdict(
+                "unprovable", "C",
+                "sqli proof needs true, false and absent-row boolean predicate payloads; use "
+                "value=\"alice' AND '1'='1'\" benign=\"alice' AND '1'='2'\" "
+                "baseline=\"zzz' AND '1'='1'\" marker=alice (the final predicate quote matters; "
+                "raw values are URL-encoded automatically)",
+                ev,
+            )
         if any(arms[name]["status"] != 200 for name in arms):
             return Verdict("unprovable", "C", "boolean sqli arms must all complete with HTTP 200", ev)
         marker = str(values["marker"])
@@ -553,7 +605,12 @@ class ClassProof(HttpDiff):
                 f"true predicate returned {marker!r}; false predicate and true predicate on an absent row did not",
                 ev,
             )
-        return Verdict("refuted", "B", "boolean predicate semantics were not observed", ev)
+        return Verdict(
+            "refuted", "B",
+            f"boolean predicate semantics were not observed; marker {marker!r} must be returned only by the "
+            "true-predicate arm",
+            ev,
+        )
 
     def _decide_traversal(self, ev: dict) -> Verdict:
         arms, problem = _stable_arms(ev, ("test", "control", "baseline"))
@@ -596,7 +653,12 @@ class ClassProof(HttpDiff):
             or expected in str(values["value"])
             or control_expected in str(values["benign"])
         ):
-            return Verdict("unprovable", "C", "ssti expected outputs must be distinct and absent from the input expressions", ev)
+            return Verdict(
+                "unprovable", "C",
+                "ssti expected outputs must be distinct and absent from the input expressions; use "
+                "value={{7*7}}, benign={{7*8}}, expect=49, benign_expect=56 (URL-encode in URLs)",
+                ev,
+            )
         test, control = arms["test"], arms["control"]
         test_body, control_body = test.get("body", ""), control.get("body", "")
         if (
@@ -613,7 +675,12 @@ class ClassProof(HttpDiff):
                 f"two expressions produced their distinct expected outputs {expected!r} and {control_expected!r}",
                 ev,
             )
-        return Verdict("refuted", "B", "expressions did not produce the expected evaluated outputs", ev)
+        return Verdict(
+            "refuted", "B",
+            "expressions did not produce the expected evaluated outputs; check expect/benign_expect match "
+            "value={{7*7}} -> 49 and benign={{7*8}} -> 56",
+            ev,
+        )
 
     def _decide_redirect(self, ev: dict) -> Verdict:
         arms, problem = _stable_arms(ev, ("test", "control", "baseline"))
@@ -622,8 +689,13 @@ class ClassProof(HttpDiff):
         values = ev["values"]
         external = [str(values["value"]), str(values["baseline"])]
         internal = str(values["benign"])
-        if any(urllib.parse.urlsplit(url).scheme not in ("http", "https") or not urllib.parse.urlsplit(url).netloc for url in external):
+        external_parts = [urllib.parse.urlsplit(url) for url in external]
+        if any(part.scheme not in ("http", "https") or not part.netloc for part in external_parts):
             return Verdict("unprovable", "C", "redirect proof needs two absolute external destinations", ev)
+        target = urllib.parse.urlsplit(str(ev.get("test_url") or ""))
+        target_origin = (target.scheme.lower(), target.netloc.lower())
+        if any((part.scheme.lower(), part.netloc.lower()) == target_origin for part in external_parts):
+            return Verdict("unprovable", "C", "redirect destinations must differ from the target origin", ev)
         if not internal.startswith("/") or internal.startswith("//"):
             return Verdict("unprovable", "C", "redirect control must be an on-origin absolute path", ev)
         expected = {"test": external[0], "control": internal, "baseline": external[1]}
@@ -653,7 +725,13 @@ class ClassProof(HttpDiff):
                 or headers.get("access-control-allow-credentials", "").lower() != "true"
                 or marker not in res.get("body", "")
             ):
-                return Verdict("refuted", "B", f"{name} origin was not reflected with credentials and the protected marker", ev)
+                preview = (res.get("body") or "").replace("\n", " ")[:120]
+                return Verdict(
+                    "refuted", "B",
+                    f"{name} origin was not reflected with credentials and marker {marker!r}; marker must be "
+                    f"a field present in the response body (body: {preview!r})",
+                    ev,
+                )
         return Verdict("proven", "A", "two distinct origins received exact ACAO reflection, credentials and the protected marker", ev)
 
     def _decide_host(self, ev: dict) -> Verdict:
@@ -668,7 +746,13 @@ class ClassProof(HttpDiff):
             res = arms[name]
             body = res.get("body", "") + "\n" + res.get("headers", {}).get("location", "")
             if res["status"] != 200 or not _link_with_host(body, host, marker):
-                return Verdict("refuted", "B", f"{name} Host did not control the security-sensitive link", ev)
+                return Verdict(
+                    "refuted", "B",
+                    f"{name} Host did not control the security-sensitive link; marker {marker!r} must be a "
+                    "path/token present in a link in both arms (for reset links use marker=/reset?token=), "
+                    "not the attacker host itself",
+                    ev,
+                )
         return Verdict("proven", "A", "the supplied Host value controlled a token-bearing link in both request arms", ev)
 
     def _decide_cache(self, ev: dict) -> Verdict:
@@ -685,7 +769,12 @@ class ClassProof(HttpDiff):
         if marker in clean.get("body", ""):
             return Verdict("inconclusive", "C", "the fresh control already contained the attacker marker", ev)
         if marker not in attack.get("body", ""):
-            return Verdict("refuted", "B", "the attacker marker was not accepted on the prime request", ev)
+            return Verdict(
+                "refuted", "B",
+                f"the attacker marker {marker!r} was not accepted on the prime request; marker should equal "
+                "the injected X-Forwarded-Host value (for example hx.invalid)",
+                ev,
+            )
         crossed = [marker in res.get("body", "") for res in victims]
         if not all(crossed):
             return Verdict(
@@ -729,7 +818,12 @@ class ClassProof(HttpDiff):
                 f"alg={expected_alg} reached the protected marker; garbage and anonymous controls were refused",
                 ev,
             )
-        return Verdict("refuted", "B", "the candidate token did not bypass the protected endpoint", ev)
+        return Verdict(
+            "refuted", "B",
+            "the candidate token did not bypass the protected endpoint; headers_test needs a three-part "
+            "alg=none JWT and marker must be a string in the protected response",
+            ev,
+        )
 
 
 # --------------------------------------------------------------------------- IDOR
@@ -1336,6 +1430,263 @@ def browser_executable() -> str | None:
     return next((path for path in candidates if os.path.isfile(path)), None)
 
 
+def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
+    head = bytearray([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        head.append(0x80 | n)
+    elif n < 65536:
+        head.append(0x80 | 126)
+        head.extend(struct.pack(">H", n))
+    else:
+        head.append(0x80 | 127)
+        head.extend(struct.pack(">Q", n))
+    mask = os.urandom(4)
+    head.extend(mask)
+    masked = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+    sock.sendall(bytes(head) + masked)
+
+
+def _ws_recv_message(sock: socket.socket) -> str | None:
+    chunks: list[bytes] = []
+    while True:
+        def read_exact(count: int) -> bytes:
+            buf = b""
+            while len(buf) < count:
+                part = sock.recv(count - len(buf))
+                if not part:
+                    raise ConnectionError("DevTools socket closed")
+                buf += part
+            return buf
+
+        first, second = read_exact(2)
+        fin, opcode = bool(first & 0x80), first & 0x0F
+        masked, length = bool(second & 0x80), second & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", read_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", read_exact(8))[0]
+        mask = read_exact(4) if masked else None
+        payload = read_exact(length)
+        if mask:
+            payload = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+        if opcode == 9:  # ping
+            _ws_send_frame(sock, 10, payload)
+            continue
+        if opcode == 8:  # close
+            return None
+        if opcode in (0, 1, 2):
+            chunks.append(payload)
+            if fin:
+                return b"".join(chunks).decode("utf-8", "replace")
+
+
+def _ws_connect(url: str, timeout: float = 5.0) -> socket.socket:
+    parts = urllib.parse.urlsplit(url)
+    sock = socket.create_connection((parts.hostname, parts.port or 80), timeout=timeout)
+    key = base64.b64encode(os.urandom(16)).decode()
+    path = parts.path + (("?" + parts.query) if parts.query else "")
+    request = (
+        f"GET {path} HTTP/1.1\r\nHost: {parts.hostname}:{parts.port or 80}\r\n"
+        f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    sock.sendall(request.encode())
+    response = b""
+    while b"\r\n\r\n" not in response:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ConnectionError("DevTools websocket handshake failed")
+        response += chunk
+    if b" 101 " not in response.split(b"\r\n", 1)[0]:
+        raise ConnectionError("DevTools websocket rejected")
+    return sock
+
+
+def _stop_browser(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _browser_dom_cdp(exe: str, url: str, timeout: float, profile: str, proxy) -> tuple[str | None, str]:
+    """Dump the post-script DOM over DevTools, auto-dismissing alert/confirm dialogs."""
+    command = [
+        exe, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+        "--disable-background-networking", "--disable-extensions", "--disable-sync",
+        "--no-first-run", "--no-default-browser-check", f"--user-data-dir={profile}",
+        "--remote-debugging-port=0",
+    ]
+    if proxy:
+        command.extend((f"--proxy-server={proxy.env()['HTTP_PROXY']}", "--proxy-bypass-list=<-loopback>"))
+    command.append("about:blank")
+    proc = subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace", start_new_session=True,
+    )
+    lines: list[str] = []
+    lock = threading.Lock()
+
+    def reader() -> None:
+        try:
+            for line in proc.stderr or []:
+                with lock:
+                    lines.append(line)
+        except Exception:  # noqa: BLE001
+            pass
+
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
+    sock = None
+    try:
+        deadline = time.time() + min(10.0, max(3.0, timeout / 3))
+        ws_url = None
+        while time.time() < deadline:
+            with lock:
+                snapshot = list(lines)
+            for line in snapshot:
+                match = re.search(r"DevTools listening on (ws://\S+)", line)
+                if match:
+                    ws_url = match.group(1)
+                    break
+            if ws_url:
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if not ws_url:
+            raise RuntimeError("Chrome DevTools endpoint did not start")
+        parts = urllib.parse.urlsplit(ws_url)
+        devtools = f"http://{parts.hostname}:{parts.port}"
+        page_ws = None
+        for _ in range(20):
+            try:
+                with urllib.request.urlopen(devtools + "/json/list", timeout=2) as resp:
+                    targets = json.loads(resp.read().decode())
+                page = next((t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None)
+                if page:
+                    page_ws = page["webSocketDebuggerUrl"]
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.05)
+        if not page_ws:
+            raise RuntimeError("Chrome DevTools page target missing")
+        sock = _ws_connect(page_ws, timeout=5)
+        counter = [0]
+
+        def send(method: str, params: dict | None = None) -> int:
+            counter[0] += 1
+            _ws_send_frame(sock, 1, json.dumps({"id": counter[0], "method": method, "params": params or {}}).encode())
+            return counter[0]
+
+        def pump_until(predicate, until: float) -> dict:
+            while time.time() < until:
+                sock.settimeout(max(0.05, until - time.time()))
+                message = _ws_recv_message(sock)
+                if message is None:
+                    raise RuntimeError("Chrome DevTools socket closed")
+                data = json.loads(message)
+                if data.get("method") == "Page.javascriptDialogOpening":
+                    send("Page.handleJavaScriptDialog", {"accept": True})
+                if predicate(data):
+                    return data
+            raise TimeoutError("browser timed out")
+
+        page_id = send("Page.enable")
+        pump_until(lambda d: d.get("id") == page_id, time.time() + 5)
+        runtime_id = send("Runtime.enable")
+        pump_until(lambda d: d.get("id") == runtime_id, time.time() + 5)
+        nav_id = send("Page.navigate", {"url": url})
+        nav_deadline = time.time() + max(1.0, timeout - 1.0)
+        loaded = False
+        while time.time() < nav_deadline and not loaded:
+            sock.settimeout(max(0.05, nav_deadline - time.time()))
+            message = _ws_recv_message(sock)
+            if message is None:
+                raise RuntimeError("Chrome DevTools socket closed during navigation")
+            data = json.loads(message)
+            if data.get("method") == "Page.javascriptDialogOpening":
+                send("Page.handleJavaScriptDialog", {"accept": True})
+            if data.get("method") == "Page.loadEventFired":
+                loaded = True
+            elif data.get("id") == nav_id and data.get("error"):
+                raise RuntimeError(f"navigation failed: {data['error']}")
+        if not loaded:
+            raise TimeoutError("browser timed out")
+        end = time.time() + 0.25
+        while time.time() < end:
+            try:
+                sock.settimeout(max(0.01, end - time.time()))
+                message = _ws_recv_message(sock)
+            except (socket.timeout, TimeoutError):
+                break
+            if message is None:
+                break
+            data = json.loads(message)
+            if data.get("method") == "Page.javascriptDialogOpening":
+                send("Page.handleJavaScriptDialog", {"accept": True})
+        eval_id = send("Runtime.evaluate", {"expression": "document.documentElement.outerHTML", "returnByValue": True})
+        result = pump_until(lambda d: d.get("id") == eval_id, time.time() + 5)
+        dom = ((result.get("result") or {}).get("result") or {}).get("value")
+        if not dom or not str(dom).strip():
+            raise RuntimeError("empty dom")
+        return str(dom), ""
+    finally:
+        if sock:
+            try:
+                sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _stop_browser(proc)
+        try:
+            if proc.stderr:
+                proc.stderr.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+        reader_thread.join(timeout=2)
+
+
+def _browser_dom_dump(exe: str, url: str, timeout: float, profile: str, proxy) -> tuple[str | None, str]:
+    command = [
+        exe, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+        "--disable-background-networking", "--disable-extensions", "--disable-sync",
+        "--no-first-run", "--no-default-browser-check", f"--user-data-dir={profile}",
+    ]
+    if proxy:
+        command.extend((f"--proxy-server={proxy.env()['HTTP_PROXY']}", "--proxy-bypass-list=<-loopback>"))
+    command.extend(("--virtual-time-budget=4000", "--dump-dom", url))
+    try:
+        out = subprocess.run(
+            command, capture_output=True, timeout=timeout, text=True, encoding="utf-8", errors="replace"
+        )
+        dom = out.stdout or ""
+        if dom.strip():
+            return dom, ""
+        error = (out.stderr or "empty dom").strip().splitlines()[-1][:300] if out.stderr else "empty dom"
+        return None, error
+    except subprocess.TimeoutExpired:
+        return None, f"chromium timed out after {timeout}s"
+    except OSError as e:
+        return None, f"chromium failed to start: {e}"
+
+
 def _browser_dom(url: str, timeout: float = 30.0, scope=None, evidence=None) -> tuple[str | None, str, list[dict]]:
     """Dump the post-script DOM in a fresh profile, with every request behind the scope proxy."""
     exe = browser_executable()
@@ -1349,25 +1700,20 @@ def _browser_dom(url: str, timeout: float = 30.0, scope=None, evidence=None) -> 
             from .egress import EgressProxy
 
             proxy = EgressProxy(scope).start()
-        command = [
-            exe, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
-            "--disable-background-networking", "--disable-extensions", "--disable-sync",
-            "--no-first-run", "--no-default-browser-check", f"--user-data-dir={profile}",
-        ]
-        if proxy:
-            command.extend((f"--proxy-server={proxy.env()['HTTP_PROXY']}", "--proxy-bypass-list=<-loopback>"))
-        command.extend(("--virtual-time-budget=4000", "--dump-dom", url))
-        out = subprocess.run(
-            command, capture_output=True, timeout=timeout, text=True, encoding="utf-8", errors="replace"
-        )
-        dom = out.stdout or ""
-        if not dom.strip():
-            dom = None
-            error = (out.stderr or "empty dom").strip().splitlines()[-1][:300] if out.stderr else "empty dom"
-    except subprocess.TimeoutExpired:
-        error = f"chromium timed out after {timeout}s"
-    except OSError as e:
-        error = f"chromium failed to start: {e}"
+        try:
+            dom, error = _browser_dom_cdp(exe, url, timeout, profile, proxy)
+        except Exception as e:  # noqa: BLE001
+            text = str(e)
+            if isinstance(e, OSError) or "did not start" in text or "target missing" in text:
+                fallback_profile = tempfile.mkdtemp(prefix="hx-chrome-")
+                try:
+                    dom, error = _browser_dom_dump(exe, url, timeout, fallback_profile, proxy)
+                finally:
+                    shutil.rmtree(fallback_profile, ignore_errors=True)
+            elif isinstance(e, TimeoutError) or "timed out" in text:
+                dom, error = None, f"chromium timed out after {timeout}s"
+            else:
+                dom, error = None, text[:300]
     finally:
         if proxy:
             decisions = list(proxy.decisions)

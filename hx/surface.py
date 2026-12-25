@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 
-from .util import read_jsonl, utcnow
+from .util import alg_none_jwt, read_jsonl, utcnow
 
 ID_SEGMENT = re.compile(
     r"^(?:\d+|0x[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -294,7 +294,7 @@ CONCRETE = {
     },
     "host": {"marker": "{$MARKER}", "headers_test": {"Host": "hx.invalid"}, "headers_control": None},
     "cache": {
-        "marker": "{$MARKER}",
+        "marker": "hx.invalid",
         "headers_test": {"X-Forwarded-Host": "hx.invalid"},
         "headers_control": {},
     },
@@ -312,8 +312,8 @@ CONCRETE = {
     },
     "jwt": {
         "marker": "{$MARKER}", "expect_alg": "none",
-        "headers_test": {"Authorization": "Bearer {$JWT}"},
-        "headers_control": {"Authorization": "Bearer {$INVALID_JWT}"},
+        "headers_test": {"Authorization": "Bearer " + alg_none_jwt()},
+        "headers_control": {"Authorization": "Bearer not-a-token"},
     },
 }
 CLASS_PROOFS = {"redirect", "cors", "host", "cache", "ssti", "sqli", "traversal", "jwt"}
@@ -677,6 +677,22 @@ def plan(entries: list["Entry"], identities: list[str] | None = None,
                 out.append({
                     "oracle": "oob.inject",
                     "why": "XML-shaped route: external entity must fetch a fresh canary nonce",
+                    "params": params,
+                })
+            elif any(h in low for h in ("/api/config", "/api/v1/config", "/config")):
+                params = {"url_template": url, "class": "cors"}
+                params.update(CONCRETE["cors"])
+                out.append({
+                    "oracle": "http.classproof",
+                    "why": "CORS reflection: exact origin reflection with credentials on two Origin controls",
+                    "params": params,
+                })
+            elif low.rstrip("/").endswith("/page"):
+                params = {"url_template": url, "class": "cache"}
+                params.update(CONCRETE["cache"])
+                out.append({
+                    "oracle": "http.classproof",
+                    "why": "cache poisoning: X-Forwarded-Host must persist into a fresh victim read",
                     "params": params,
                 })
             else:

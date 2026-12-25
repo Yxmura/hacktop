@@ -9,14 +9,21 @@ becomes a paired probe never becomes a verdict; this is the step most hunters sk
     vulnerability proof; use http.classproof when the class is one of the eight below.
 
   http.classproof (grade A only when the class predicate and every control pass):
-    class=sqli       value=true predicate, benign=false predicate, baseline=true predicate on an absent row, marker=expected row
+    class=sqli       value="alice' AND '1'='1'" benign="alice' AND '1'='2'" baseline="zzz' AND '1'='1'" marker=alice
+                     (the final predicate quote matters; marker is the expected row returned only by the true arm;
+                     raw spaces/quotes are URL-encoded automatically)
     class=traversal  value=../secret, benign=../missing, baseline=public-file, marker=sealed outside-root content
-    class=ssti       value={{7*7}}, benign={{7*8}}, expect=49, benign_expect=56 (use URL-encoded expressions in URLs)
+    class=ssti       value={{7*7}}, benign={{7*8}}, expect=49, benign_expect=56 (raw expressions are URL-encoded automatically)
     class=redirect   value=https://evil/a, baseline=https://evil/b, benign=/local; redirects are never followed
-    class=cors       marker=private-field, headers_test/headers_control carry two Origins; exact ACAO + credentials required
-    class=host       marker=/reset?token=, headers_test/headers_control carry two Hosts; the Host must control the link
-    class=cache      marker=attacker-content, headers_test primes the cache; a fresh clean control and victim read are automatic
-    class=jwt        marker=admin-field, headers_test=Bearer token, headers_control=Bearer junk, expect_alg=none; anonymous control is automatic
+                     destinations must differ from the target origin
+    class=cors       marker=a field/value present in the response body (not a header name), headers_test/headers_control
+                     carry two distinct Origins; exact ACAO + credentials required
+    class=host       marker=a path/token present in both links (for reset links /reset?token=), not the attacker host;
+                     headers_test/headers_control carry two Hosts; the Host must control the link
+    class=cache      marker=the injected host value (for example hx.invalid), headers_test primes the cache
+                     (X-Forwarded-Host or Host); a fresh clean control and victim read are automatic
+    class=jwt        marker=response-body field, headers_test=Bearer alg=none JWT, headers_control=Bearer junk,
+                     expect_alg=none; anonymous control is automatic
 
   idor.differential (grade A): two real identities; the victim's sealed nonce must come back to the
     attacker, and own, owner, anonymous and missing-object controls must agree. URL mode uses

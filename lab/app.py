@@ -529,7 +529,8 @@ fetch(target,{{credentials:'include'}}).then(async r=>{{
                     body = lab.cache.get(key)
                     hit = body is not None
                     if body is None:
-                        body = lab.page(self.headers.get("X-Forwarded-Host") or "")
+                        forwarded = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+                        body = lab.page(forwarded)
                         lab.cache[key] = body
                     return self._send(200, body, "text/html; charset=utf-8",
                                       {"X-Cache": "HIT" if hit else "MISS"})

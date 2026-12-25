@@ -138,16 +138,16 @@ def render(items: list[dict]) -> str:
     if not items:
         return "scratchpad empty; run `hx pad seed` or `hx pad add <text>`"
     lines = []
+    counts = {name: sum(1 for item in items if item.get("status") == name) for name in MARKS}
+    if counts["open"]:
+        first = next(item for item in items if item.get("status", "open") == "open")
+        lines.append(render_next(first))
+        lines.append("")
     for item in items:
         mark = MARKS.get(item.get("status", "open"), "[?]")
         note = f"  -- {item['note']}" if item.get("note") else ""
         lines.append(f"{mark} {item.get('id', '?'):<4} {item.get('text', '')}{note}")
-    counts = {name: sum(1 for item in items if item.get("status") == name) for name in MARKS}
     lines.append(
         f"{len(items)} items: {counts['open']} open, {counts['done']} done, {counts['skipped']} skipped"
     )
-    if counts["open"]:
-        first = next(item for item in items if item.get("status", "open") == "open")
-        lines.append("")
-        lines.append(render_next(first))
     return "\n".join(lines)

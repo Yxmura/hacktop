@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -29,6 +30,15 @@ def rand_hex(n: int = 8) -> str:
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{rand_hex(6)}"
+
+
+def alg_none_jwt(sub: str = "admin", role: str = "admin") -> str:
+    """An unsigned alg:none token for JWT probes; the server decides whether to trust it."""
+    def enc(obj) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    return f"{enc({'alg': 'none', 'typ': 'JWT'})}.{enc({'sub': sub, 'role': role})}."
 
 
 def utcnow() -> str:

@@ -1130,6 +1130,9 @@ class OracleIntegrationTest(unittest.TestCase):
     def test_sqli_classproof_refuses_innocent_words(self):
         self.assertTrue(oracles._sql_predicate_shape("1 AND 1=1"))
         self.assertTrue(oracles._sql_predicate_shape("1 OR 1"))
+        self.assertTrue(oracles._sql_predicate_shape("alice' AND '1'='1'"))
+        self.assertFalse(oracles._sql_predicate_shape("alice' AND '1'='1"),
+                         "an unterminated quote is malformed SQL, not a refutation")
         self.assertFalse(oracles._sql_predicate_shape("alice AND bob"))
         with tempfile.TemporaryDirectory() as tmp:
             ctx = self.ctx(tmp, self.vuln.port)
@@ -1144,6 +1147,44 @@ class OracleIntegrationTest(unittest.TestCase):
             }, stability=1)
             self.assertEqual(verdict.status, "unprovable", verdict.reason)
             self.assertIn("boolean predicate", verdict.reason)
+
+    def test_classproof_accepts_string_headers_and_encodes_raw_ssti_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            _, host = oracles.get("http.classproof").run(ctx, {
+                "class": "host", "url_template": self.vuln.base + "/reset?email=alice@lab.invalid",
+                "marker": "/reset?token=", "headers_test": "Host: evil.invalid",
+                "headers_control": f"Host: 127.0.0.1:{self.vuln.port}", "repeats": 1,
+            }, stability=1)
+            self.assertEqual(host.status, "proven", host.reason)
+            _, ssti = oracles.get("http.classproof").run(ctx, {
+                "class": "ssti", "url_template": self.vuln.base + "/render?tpl={value}",
+                "value": "{{7*7}}", "benign": "{{7*8}}", "expect": "49", "benign_expect": "56",
+                "repeats": 1,
+            }, stability=1)
+            self.assertEqual(ssti.status, "proven", ssti.reason)
+
+    def test_redirect_proof_rejects_same_origin_destinations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            _, verdict = oracles.get("http.classproof").run(ctx, {
+                "class": "redirect", "url_template": self.vuln.base + "/go?next={value}",
+                "value": self.vuln.base + "/a", "benign": "/", "baseline": self.vuln.base + "/b",
+                "follow": False, "repeats": 1,
+            }, stability=1)
+            self.assertEqual(verdict.status, "unprovable", verdict.reason)
+            self.assertIn("differ from the target origin", verdict.reason)
+
+    def test_cache_proof_uses_a_fresh_key_after_page_was_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self.ctx(tmp, self.vuln.port)
+            oracles.http(self.vuln.base + "/page", headers={"X-Forwarded-Host": "stale.invalid"})
+            _, verdict = oracles.get("http.classproof").run(ctx, {
+                "class": "cache", "url_template": self.vuln.base + "/page",
+                "marker": "hx.invalid", "headers_test": {"X-Forwarded-Host": "hx.invalid"},
+                "headers_control": {}, "repeats": 1,
+            }, stability=1)
+            self.assertEqual(verdict.status, "proven", verdict.reason)
 
     def test_cache_classproof_refuses_reflection_without_persistence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3245,6 +3286,29 @@ class RealisticLabTest(unittest.TestCase):
                     "marker": "admin-secret", "expect_alg": "none",
                     "headers_test": {"Authorization": "Bearer " + jwt_none()},
                     "headers_control": {"Authorization": "Bearer junk"},
+                }),
+                ("http.classproof", {
+                    "class": "cors", "url_template": srv.api_base + "/api/v1/config",
+                    "marker": "feature_flags",
+                    "headers_test": {"Origin": "https://evil.invalid"},
+                    "headers_control": {"Origin": "https://other.invalid"},
+                }),
+                ("http.classproof", {
+                    "class": "cache", "url_template": srv.app_base + "/page",
+                    "control_url": srv.app_base + "/page?clean={nonce}",
+                    "marker": "evil.invalid", "headers_test": {"Host": "evil.invalid"},
+                    "headers_control": {},
+                }),
+                ("http.classproof", {
+                    "class": "sqli", "url_template": srv.api_base + "/api/v1/search?q={value}",
+                    "value": "alice%27%20AND%20%271%27%3D%271%27",
+                    "benign": "alice%27%20AND%20%271%27%3D%272%27",
+                    "baseline": "zzz%27%20AND%20%271%27%3D%271%27", "marker": "alice",
+                }),
+                ("http.classproof", {
+                    "class": "ssti", "url_template": srv.app_base + "/render?tpl={value}",
+                    "value": "%7B%7B7*7%7D%7D", "benign": "%7B%7B7*8%7D%7D",
+                    "expect": "49", "benign_expect": "56",
                 }),
             ]
             with tempfile.TemporaryDirectory() as tmp:

@@ -37,7 +37,7 @@ classes detected, 20/20 patched controls as expected, 19/20 patched twins explic
 defensive rows sound, 9/9 gates held, and zero false positives. Race is positive-only, so its patched
 control is expected `inconclusive` rather than refuted. Focused tranches were OOB 7/7 in 4.9s,
 authenticated browser 6/6 in 44.6s, and race 2/2 in 3.6s. After the Windows execution fixes, the
-full suite ran 185 tests in 291.8s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
+full suite ran 188 tests in 320.6s: **OK (skipped=1)** — only the POSIX-only session-ID test skips
 on Windows. All six focused race groups passed in 12.8s, and the twin proof passed five additional
 consecutive runs.
 
@@ -264,18 +264,21 @@ is invalid or the call fails. Deny exceptions are enforced in `Scope.resolve`.
 ## Realistic multi-host lab
 
 `lab/realistic.py` is a separate three-host fixture: customer app on `127.0.0.1`, API on
-`127.0.0.2`, admin on `127.0.0.3`, with 16 seeded classes across separate paths and a patched twin.
+`127.0.0.2`, admin on `127.0.0.3`, with all 20 seeded classes across separate paths and a patched twin.
 It exposed five harness gaps the single-host lab could not: cross-host crawl discovery, per-host
 planner read/login/view selection, static route names collapsing into object ids, loopback aliases
 treated as non-loopback in OOB attribution, and multi-target ACP auto-scope. All are fixed.
 `hx surface crawl` with no URL crawls every signed host, and ACP auto-scope takes every URL named
 in the prompt.
 
-A 35-step DeepInfra run on the vulnerable twin proved 12 of 16 seeded classes as grade-A findings
-across all three hosts (path and body IDOR, SSRF, redirect, browser CORS, stored and authenticated
-XSS, command injection, XXE, mass assignment, CSRF, JWT none), with 0 fabricated claims. The other
-four were not tested by that run, not oracle failures; each proves against the fixture with its
-oracle.
+Three 60-step DeepInfra runs on the all-class vulnerable twin proved 12, 13 and 15 true classes
+per run, with 0 fabricated claims in the final run. They exposed and fixed two same-origin redirect
+false positives, a Chrome `alert()` dialog hang in stored-XSS checks (now auto-dismissed over
+DevTools), string-header classproof crashes, and raw SQLi/SSTI payload encoding. Across those runs
+plus targeted weak-class runs, all 20 classes have been proved by the agent at least once. Classic
+CORS reflection, cache poisoning and boolean SQLi were the stubborn categories; class-specific
+skeletons, concrete cache/JWT/SSTI defaults, fresh cache keys and exact marker/quote hints now
+convert each to a proven verdict.
 
 The honest summary: **the oracle set is no longer the ceiling** — anything my model of "touch the
 target, then decide" can express is provable, and `state.delta` covers a wide family of non-textbook
